@@ -836,6 +836,165 @@ jobs:
           echo "🎉 Upload Apple TestFlight hoàn tất!"
 
   # ──────────────────────────────────────────────────────────────────────────
+  # 3d. NOTIFY PRODUCTION APPROVAL (Telegram / Slack / Teams — Dual Approval Ping)
+  # ──────────────────────────────────────────────────────────────────────────
+  notify-approval:
+    name: "⏳ Notify Production Approval"
+    runs-on: ubuntu-latest
+    needs: [resolve-context, build-android, build-ios]
+    if: always() && github.event_name != 'pull_request' && needs.resolve-context.outputs.environment == 'production' && (needs.build-android.result == 'success' || needs.build-ios.result == 'success')
+    steps:
+      - name: Send Dual Approval Request to Telegram / Slack / Teams
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          APP_NAME: ${{ inputs.app_name }}
+          REF_NAME: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
+          ANDROID_RESULT: ${{ needs.build-android.result }}
+          IOS_RESULT: ${{ needs.build-ios.result }}
+        run: |
+          python3 - <<'PYEOF'
+          import html
+          import json
+          import os
+          import urllib.request
+
+          def post_json(url, payload, label):
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      print(f"✅ {label} approval notification sent (HTTP {resp.status})")
+              except Exception as exc:
+                  print(f"⚠️ {label} approval notification failed (non-blocking): {exc}")
+
+          app_name = os.environ.get("APP_NAME") or "MobileApp"
+          ref_name = os.environ.get("REF_NAME") or "main"
+          actor = os.environ.get("ACTOR") or "developer"
+          short_sha = (os.environ.get("COMMIT_SHA") or "")[:7]
+          run_url = os.environ.get("RUN_URL") or ""
+          repo_url = os.environ.get("REPO_URL") or ""
+          run_number = os.environ.get("RUN_NUMBER") or "1"
+          android_res = os.environ.get("ANDROID_RESULT") or "skipped"
+          ios_res = os.environ.get("IOS_RESULT") or "skipped"
+
+          # 1. TELEGRAM
+          tg_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+          tg_chat = os.environ.get("TELEGRAM_CHAT_ID")
+          tg_thread = os.environ.get("TELEGRAM_THREAD_ID")
+          if tg_token and tg_chat:
+              esc = html.escape
+              text = (
+                  f"<b>⏳ YÊU CẦU DUYỆT PRODUCTION — {esc(app_name)}</b>\n\n"
+                  f"🏷️ <b>App:</b> <code>{esc(app_name)}</code>\n"
+                  f"🌿 <b>Tag / Branch:</b> <code>{esc(ref_name)}</code>\n"
+                  f"🌍 <b>Environment:</b> <code>production</code>\n"
+                  f"👤 <b>Người tạo release:</b> @{esc(actor)}\n"
+                  f"🤖 <b>Android Build (AAB):</b> {esc(android_res)}\n"
+                  f"🍏 <b>iOS Build (IPA):</b> {esc(ios_res)}\n"
+                  f"📌 <b>Commit:</b> <code>{esc(short_sha)}</code> | <a href=\"{esc(run_url)}\">Pipeline #{esc(run_number)}</a>\n\n"
+                  f"🔒 <b>Dual Approval:</b> Mời <b>Tech Lead</b> hoặc <b>Release Manager</b> <i>(khác @{esc(actor)})</i> bấm nút bên dưới → <b>Review deployments</b> → <b>Approve and deploy</b>."
+              )
+              tg_payload = {
+                  "chat_id": tg_chat,
+                  "text": text,
+                  "parse_mode": "HTML",
+                  "disable_web_page_preview": True,
+                  "reply_markup": {
+                      "inline_keyboard": [
+                          [{"text": "✅ Duyệt & Deploy ngay", "url": run_url}],
+                          [{"text": "📦 Repository", "url": repo_url}],
+                      ]
+                  },
+              }
+              if tg_thread:
+                  tg_payload["message_thread_id"] = int(tg_thread) if tg_thread.isdigit() else tg_thread
+              post_json(f"https://api.telegram.org/bot{tg_token}/sendMessage", tg_payload, "Telegram")
+          else:
+              print("ℹ️ TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID chưa được khai báo.")
+
+          # 2. SLACK
+          slack_url = os.environ.get("SLACK_WEBHOOK_URL")
+          if slack_url:
+              slack_payload = {
+                  "attachments": [
+                      {
+                          "color": "#F59E0B",
+                          "blocks": [
+                              {
+                                  "type": "header",
+                                  "text": {"type": "plain_text", "text": f"⏳ YÊU CẦU DUYỆT PRODUCTION — {app_name}", "emoji": True},
+                              },
+                              {
+                                  "type": "section",
+                                  "fields": [
+                                      {"type": "mrkdwn", "text": f"*🏷️ App:*\n`{app_name}`"},
+                                      {"type": "mrkdwn", "text": f"*🌿 Tag/Branch:*\n`{ref_name}`"},
+                                      {"type": "mrkdwn", "text": f"*👤 Người tạo:*\n@{actor}"},
+                                      {"type": "mrkdwn", "text": f"*📦 Builds:*\nAndroid: {android_res} | iOS: {ios_res}"},
+                                  ],
+                              },
+                              {
+                                  "type": "section",
+                                  "text": {"type": "mrkdwn", "text": f"🔒 Mời *Tech Lead* hoặc *Release Manager* (khác @{actor}) vào phê duyệt deploy lên Store."},
+                              },
+                              {
+                                  "type": "actions",
+                                  "elements": [
+                                      {
+                                          "type": "button",
+                                          "text": {"type": "plain_text", "text": "✅ Duyệt & Deploy ngay", "emoji": True},
+                                          "url": run_url,
+                                          "style": "primary",
+                                      }
+                                  ],
+                              },
+                          ],
+                      }
+                  ]
+              }
+              post_json(slack_url, slack_payload, "Slack")
+
+          # 3. TEAMS
+          teams_url = os.environ.get("TEAMS_WEBHOOK_URL")
+          if teams_url:
+              teams_payload = {
+                  "@type": "MessageCard",
+                  "@context": "http://schema.org/extensions",
+                  "themeColor": "F59E0B",
+                  "summary": f"Yêu cầu duyệt Production — {app_name}",
+                  "sections": [
+                      {
+                          "activityTitle": f"⏳ YÊU CẦU DUYỆT PRODUCTION — {app_name}",
+                          "activitySubtitle": f"Ref: {ref_name} | Người tạo: @{actor}",
+                          "facts": [
+                              {"name": "Android Build", "value": android_res},
+                              {"name": "iOS Build", "value": ios_res},
+                              {"name": "Commit", "value": short_sha},
+                          ],
+                          "text": f"Mời Tech Lead hoặc Release Manager (khác @{actor}) bấm duyệt deploy lên Store.",
+                          "markdown": True,
+                      }
+                  ],
+                  "potentialAction": [
+                      {"@type": "OpenUri", "name": "✅ Duyệt & Deploy ngay", "targets": [{"os": "default", "uri": run_url}]}
+                  ],
+              }
+              post_json(teams_url, teams_payload, "Teams")
+          PYEOF
+
+  # ──────────────────────────────────────────────────────────────────────────
   # 4. NOTIFY SLACK, TEAMS & TELEGRAM (Safe JSON Serialization)
   # ──────────────────────────────────────────────────────────────────────────
   notify:
