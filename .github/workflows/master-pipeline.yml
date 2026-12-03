@@ -151,22 +151,44 @@ jobs:
           echo "🌍 Resolved target environment: $RESOLVED_ENV (ref: $GITHUB_REF_STR)"
 
   # ──────────────────────────────────────────────────────────────────────────
-  # 1. CI — LINT, TYPE CHECK, UNIT TESTS (All branches & PRs)
+  # 1. CI — LINT, TYPE CHECK, UNIT TESTS & SECURITY SCAN (All branches & PRs)
   # ──────────────────────────────────────────────────────────────────────────
   ci-checks:
-    name: "🧪 CI — Lint, TypeCheck & Unit Tests"
-    if: inputs.skip_tests != true
+    name: "🧪 CI — Lint, TypeCheck, Tests & Security"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Consumer App Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🛡️ Gitleaks — Secret Scanning
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          GITLEAKS_VERSION="8.24.2"
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /tmp gitleaks
+          chmod +x /tmp/gitleaks
+
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            echo "🛡️ Scanning PR commit range: ${PR_BASE_SHA}..HEAD"
+            /tmp/gitleaks git --log-opts="${PR_BASE_SHA}..HEAD" --redact --verbose .
+          else
+            echo "🛡️ Scanning repository files for leaked secrets..."
+            /tmp/gitleaks dir --redact --verbose .
+          fi
+          echo "✅ Secret Scan: PASSED"
 
       - name: Setup Node.js
+        if: inputs.skip_tests != true
         uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node_version }}
 
       - name: Resolve Project Root & Install Dependencies
+        if: inputs.skip_tests != true
         env:
           PRE_CHECK_CMD: ${{ inputs.pre_check_command }}
         run: |
@@ -190,6 +212,7 @@ jobs:
           fi
 
       - name: ESLint — Code Quality Check
+        if: inputs.skip_tests != true
         env:
           STRICT_CHECKS: ${{ inputs.strict_checks }}
         run: |
@@ -213,6 +236,7 @@ jobs:
           fi
 
       - name: TypeScript — Type Safety Check
+        if: inputs.skip_tests != true
         env:
           STRICT_CHECKS: ${{ inputs.strict_checks }}
         run: |
@@ -230,6 +254,7 @@ jobs:
           fi
 
       - name: Jest — Unit Tests & Coverage
+        if: inputs.skip_tests != true
         env:
           STRICT_CHECKS: ${{ inputs.strict_checks }}
         run: |
@@ -255,40 +280,13 @@ jobs:
           fi
 
       - name: Upload Coverage Report
-        if: always()
+        if: always() && inputs.skip_tests != true
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report
           path: "**/coverage/"
           retention-days: 1
-
-  # ──────────────────────────────────────────────────────────────────────────
-  # 2. MR GOVERNANCE & SECURITY SCAN (PULL REQUESTS ONLY)
-  # ──────────────────────────────────────────────────────────────────────────
-  mr-governance:
-    name: "🛡️ Admin Governance & Security Check"
-    if: github.event_name == 'pull_request'
-    needs: [ci-checks]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Consumer App Repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Run Gitleaks Secret Scanning
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: PR Governance Summary
-        run: |
-          echo "=========================================="
-          echo "🛡️ PR GOVERNANCE REPORT"
-          echo "📌 Secret Scan: PASSED"
-          echo "📌 CI Checks: ${{ needs.ci-checks.result }}"
-          echo "=========================================="
 
   # ──────────────────────────────────────────────────────────────────────────
   # 3. BUILD — ANDROID RELEASE (Push to main/dev, Tags, workflow_dispatch)

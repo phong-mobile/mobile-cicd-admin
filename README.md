@@ -89,7 +89,7 @@ Mô hình này phân quyền **theo Team**, không cấp lẻ từng user trên 
 > *(Nếu dùng **Personal Account** thay vì Organization: không có Team, bạn mời từng user tại **Repo → Settings → Collaborators**).*
 
 ### Bước 2: Quy tắc đã tự áp dụng khi chạy `./setup-github-rules.sh`
-- **Nhánh `main`:** Cấm push trực tiếp / force-push / xóa nhánh; bắt buộc mở PR, ít nhất 1 approve, bắt buộc Code Owner review, giải quyết hết comment và pass 2 CI checks (`🧪 CI — Lint, TypeCheck & Unit Tests` & `🛡️ Admin Governance & Security Check`).
+- **Nhánh `main`:** Cấm push trực tiếp / force-push / xóa nhánh; bắt buộc mở PR, ít nhất 1 approve, bắt buộc Code Owner review, giải quyết hết comment và pass job `🧪 CI — Lint, TypeCheck, Tests & Security` (gồm Gitleaks + ESLint + TypeScript + Jest).
 - **Tag `v*.*.*`:** Chỉ team `release-managers` (hoặc Repo Admin ở Personal mode) được tạo/xóa tag.
 - **Environment `production`:** Bật **Dual Approval** (`mobile-tech-leads` / `release-managers` duyệt, cấm tự duyệt chính mình `prevent_self_approval: true`, chờ 5 phút) trước khi chạy job đẩy Google Play / TestFlight.
 - **Khuyến nghị thêm `.github/CODEOWNERS` trong repo app** (vì Ruleset có bật `require_code_owner_review`):

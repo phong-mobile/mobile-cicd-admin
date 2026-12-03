@@ -252,8 +252,7 @@ gh api -X POST "repos/${FULL_REPO}/rulesets" \
       "parameters": {
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
-          { "context": "🧪 CI — Lint, TypeCheck & Unit Tests" },
-          { "context": "🛡️ Admin Governance & Security Check" }
+          { "context": "🧪 CI — Lint, TypeCheck, Tests & Security" }
         ]
       }
     },
