@@ -171,11 +171,11 @@ echo -e "\n${BOLD}3️⃣  Cấu hình Environments (development, staging, produ
 
 gh api -X PUT "repos/${FULL_REPO}/environments/development" \
   -H "Accept: application/vnd.github+json" \
-  -f wait_timer=0 &>/dev/null || true
+  -F wait_timer=0 >/dev/null
 
 gh api -X PUT "repos/${FULL_REPO}/environments/staging" \
   -H "Accept: application/vnd.github+json" \
-  --input - <<EOF &>/dev/null || true
+  --input - <<EOF >/dev/null
 {
   "deployment_branch_policy": {
     "protected_branches": true,
@@ -189,10 +189,10 @@ if [ "$IS_ORG" = true ]; then
   # Dual approval cho Org
   gh api -X PUT "repos/${FULL_REPO}/environments/production" \
     -H "Accept: application/vnd.github+json" \
-    --input - <<EOF &>/dev/null || true
+    --input - <<EOF >/dev/null
 {
   "wait_timer": 5,
-  "prevent_self_approval": true,
+  "prevent_self_review": true,
   "reviewers": ${REVIEWERS_JSON},
   "deployment_branch_policy": {
     "protected_branches": false,
@@ -200,20 +200,25 @@ if [ "$IS_ORG" = true ]; then
   }
 }
 EOF
+  # Cho phép tag v*.*.* và nhánh main deploy vào production
+  gh api -X POST "repos/${FULL_REPO}/environments/production/deployment-branch-policies" -f name="v*" -f type="tag" &>/dev/null || true
+  gh api -X POST "repos/${FULL_REPO}/environments/production/deployment-branch-policies" -f name="main" -f type="branch" &>/dev/null || true
 else
   # Personal account: Cho phép owner deploy an toàn
   gh api -X PUT "repos/${FULL_REPO}/environments/production" \
     -H "Accept: application/vnd.github+json" \
-    --input - <<EOF &>/dev/null || true
+    --input - <<EOF >/dev/null
 {
   "wait_timer": 0,
-  "prevent_self_approval": false,
+  "prevent_self_review": false,
   "deployment_branch_policy": {
     "protected_branches": false,
     "custom_branch_policies": true
   }
 }
 EOF
+  gh api -X POST "repos/${FULL_REPO}/environments/production/deployment-branch-policies" -f name="v*" -f type="tag" &>/dev/null || true
+  gh api -X POST "repos/${FULL_REPO}/environments/production/deployment-branch-policies" -f name="main" -f type="branch" &>/dev/null || true
 fi
 
 echo -e "  ✅ Đã tạo đủ 3 Environments: development, staging, production"
