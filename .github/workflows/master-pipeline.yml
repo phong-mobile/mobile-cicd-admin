@@ -29,10 +29,15 @@ on:
         type: boolean
         default: false
       strict_checks:
-        description: "Chặn pipeline khi ESLint / TypeScript / Jest lỗi (mặc định: true)"
+        description: "Chặn pipeline khi ESLint / TypeScript / Jest / Audit lỗi (mặc định: true)"
         required: false
         type: boolean
         default: true
+      audit_level:
+        description: "Mức kiểm tra lỗ hổng thư viện: moderate | high | critical | off (mặc định: high)"
+        required: false
+        type: string
+        default: "high"
       project_path:
         description: "Đường dẫn thư mục dự án chứa package.json (mặc định: auto-detect)"
         required: false
@@ -187,6 +192,17 @@ jobs:
         with:
           node-version: ${{ inputs.node_version }}
 
+      - name: Cache Node Packages (Yarn / npm)
+        if: inputs.skip_tests != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/yarn
+            ~/.npm
+          key: ${{ runner.os }}-node-${{ inputs.node_version }}-${{ hashFiles('**/yarn.lock', '**/package-lock.json', '**/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ inputs.node_version }}-
+
       - name: Resolve Project Root & Install Dependencies
         if: inputs.skip_tests != true
         env:
@@ -209,6 +225,33 @@ jobs:
           if [ -n "$PRE_CHECK_CMD" ]; then
             echo "⚙️ Running pre-check command: $PRE_CHECK_CMD"
             bash -c "$PRE_CHECK_CMD"
+          fi
+
+      - name: 🛡️ Dependency Vulnerability Audit
+        if: inputs.skip_tests != true && inputs.audit_level != 'off'
+        env:
+          AUDIT_LEVEL: ${{ inputs.audit_level }}
+          STRICT_CHECKS: ${{ inputs.strict_checks }}
+        run: |
+          cd "$PROJECT_ROOT"
+          echo "🛡️ Auditing production dependencies (level >= $AUDIT_LEVEL)..."
+          AUDIT_OK=0
+          if [ -f "yarn.lock" ]; then
+            yarn audit --level "$AUDIT_LEVEL" --groups dependencies || AUDIT_OK=$?
+          elif [ -f "package-lock.json" ]; then
+            npm audit --omit=dev --audit-level="$AUDIT_LEVEL" || AUDIT_OK=$?
+          else
+            echo "ℹ️ Không có lockfile — bỏ qua dependency audit."
+            exit 0
+          fi
+          if [ "$AUDIT_OK" -ne 0 ]; then
+            if [ "$STRICT_CHECKS" = "true" ]; then
+              echo "❌ Phát hiện lỗ hổng bảo mật mức >= $AUDIT_LEVEL trong dependencies (strict_checks=true)."
+              exit "$AUDIT_OK"
+            fi
+            echo "⚠️ Phát hiện lỗ hổng bảo mật trong dependencies (non-blocking do strict_checks=false)."
+          else
+            echo "✅ Dependency Audit: PASSED"
           fi
 
       - name: ESLint — Code Quality Check
@@ -315,6 +358,26 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node_version }}
+
+      - name: Cache Node Packages (Yarn / npm)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/yarn
+            ~/.npm
+          key: ${{ runner.os }}-node-${{ inputs.node_version }}-${{ hashFiles('**/yarn.lock', '**/package-lock.json', '**/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ inputs.node_version }}-
+
+      - name: Cache Gradle Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/yarn.lock', '**/package-lock.json', '**/package.json', '**/android/**/*.gradle*', '**/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: Resolve Project Root & Dependencies
         env:
@@ -569,6 +632,25 @@ jobs:
         with:
           ruby-version: '3.2'
           bundler-cache: true
+
+      - name: Cache Node Packages (Yarn / npm)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/Yarn
+            ~/.cache/yarn
+            ~/.npm
+          key: ${{ runner.os }}-node-${{ inputs.node_version }}-${{ hashFiles('**/yarn.lock', '**/package-lock.json', '**/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ inputs.node_version }}-
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: pods-${{ runner.os }}-${{ hashFiles('**/yarn.lock', '**/package-lock.json', '**/package.json', '**/ios/Podfile.lock') }}
+          restore-keys: |
+            pods-${{ runner.os }}-
 
       - name: Resolve Project Root & Dependencies
         env:
