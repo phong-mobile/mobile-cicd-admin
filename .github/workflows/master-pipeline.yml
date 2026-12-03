@@ -235,23 +235,34 @@ jobs:
         run: |
           cd "$PROJECT_ROOT"
           echo "🛡️ Auditing production dependencies (level >= $AUDIT_LEVEL)..."
-          AUDIT_OK=0
+          AUDIT_FAILED=0
           if [ -f "yarn.lock" ]; then
-            yarn audit --level "$AUDIT_LEVEL" --groups dependencies || AUDIT_OK=$?
+            YARN_EXIT=0
+            yarn audit --level "$AUDIT_LEVEL" --groups dependencies || YARN_EXIT=$?
+            # Yarn v1 returns a severity bitmask: 1=info, 2=low, 4=moderate, 8=high, 16=critical
+            case "$AUDIT_LEVEL" in
+              critical) MASK=16 ;;
+              high)     MASK=24 ;;
+              moderate) MASK=28 ;;
+              *)        MASK=30 ;;
+            esac
+            if (( (YARN_EXIT & MASK) != 0 )); then
+              AUDIT_FAILED=$YARN_EXIT
+            fi
           elif [ -f "package-lock.json" ]; then
-            npm audit --omit=dev --audit-level="$AUDIT_LEVEL" || AUDIT_OK=$?
+            npm audit --omit=dev --audit-level="$AUDIT_LEVEL" || AUDIT_FAILED=$?
           else
             echo "ℹ️ Không có lockfile — bỏ qua dependency audit."
             exit 0
           fi
-          if [ "$AUDIT_OK" -ne 0 ]; then
+          if [ "$AUDIT_FAILED" -ne 0 ]; then
             if [ "$STRICT_CHECKS" = "true" ]; then
               echo "❌ Phát hiện lỗ hổng bảo mật mức >= $AUDIT_LEVEL trong dependencies (strict_checks=true)."
-              exit "$AUDIT_OK"
+              exit "$AUDIT_FAILED"
             fi
             echo "⚠️ Phát hiện lỗ hổng bảo mật trong dependencies (non-blocking do strict_checks=false)."
           else
-            echo "✅ Dependency Audit: PASSED"
+            echo "✅ Dependency Audit (level >= $AUDIT_LEVEL): PASSED"
           fi
 
       - name: ESLint — Code Quality Check
