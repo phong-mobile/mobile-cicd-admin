@@ -148,15 +148,17 @@ platform :android do
     UI.message("💬 Message:  #{message}")
     UI.message("👤 Author:   #{author}")
 
-    sh(
-      "curl", "-s", "-X", "POST", "#{server_url}/api/ota/upload",
+    curl_cmd = [
+      "curl", "-sf", "-X", "POST", "#{server_url}/api/ota/upload",
       "-F", "file=@#{apk_path}",
       "--form-string", "environment=#{build_env.downcase}",
       "--form-string", "flavor=#{flavor}",
       "--form-string", "message=#{message}",
       "--form-string", "author=#{author}",
       "--form-string", "branch=#{branch}"
-    )
+    ]
+    curl_cmd.concat(["-H", "x-api-key: #{ENV['OTA_API_KEY']}"]) if ENV['OTA_API_KEY'] && !ENV['OTA_API_KEY'].empty?
+    sh(*curl_cmd)
     UI.success("🎉 Đã phân phối bản APK (#{build_env}) lên OTA Portal thành công!")
   end
 

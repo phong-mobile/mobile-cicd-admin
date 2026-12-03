@@ -240,8 +240,9 @@
                 const env = data.environment || 'dev';
                 const envClass = env === 'prod' ? 'badge-prod' : (env === 'beta' ? 'badge-beta' : 'badge-dev');
                 const envLabel = env === 'prod' ? '👑 PROD' : (env === 'beta' ? '🧪 BETA' : '🛠️ DEV');
-                const flavorLabel = data.flavor ? `flavor=${data.flavor}` : `flavor=${env}`;
-                const platformLabel = data.platform === 'ios' ? ' iOS (.ipa)' : `🤖 Android (.${data.fileType || 'apk'})`;
+                const flavorLabel = `flavor=${escapeHtml(data.flavor || env)}`;
+                const safeFileType = escapeHtml(data.fileType || 'apk');
+                const platformLabel = data.platform === 'ios' ? ' iOS (.ipa)' : `🤖 Android (.${safeFileType})`;
 
                 document.getElementById('badges-container').innerHTML = `
                     <span class="badge ${envClass}">${envLabel}</span>
@@ -265,12 +266,14 @@
                 if (isIos) {
                     btn.textContent = "📲 Cài đặt OTA (iOS Safari)";
                     btn.onclick = () => {
-                        window.location.href = data.installUrl;
+                        const target = safeUrl(data.installUrl);
+                        if (target !== '#') window.location.href = target;
                     };
                 } else {
                     btn.textContent = `📥 Tải file .${data.fileType ? data.fileType.toUpperCase() : 'APK'} trực tiếp`;
                     btn.onclick = () => {
-                        window.location.href = data.fileUrl || data.installUrl;
+                        const target = safeUrl(data.fileUrl || data.installUrl);
+                        if (target !== '#') window.location.href = target;
                     };
                 }
 
@@ -282,9 +285,28 @@
             }
         }
 
+        function safeUrl(rawUrl) {
+            if (!rawUrl || typeof rawUrl !== 'string') return '#';
+            const trimmed = rawUrl.trim();
+            if (
+                trimmed.startsWith('https://') ||
+                trimmed.startsWith('http://') ||
+                trimmed.startsWith('itms-services://') ||
+                trimmed.startsWith('/')
+            ) {
+                return trimmed;
+            }
+            return '#';
+        }
+
         function escapeHtml(str) {
             if (!str) return '';
-            return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+            return String(str)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;");
         }
 
         fetchDetails();

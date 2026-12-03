@@ -37,8 +37,9 @@ if [ -z "$PROJECT_NAME" ]; then
   exit 1
 fi
 
+PROJECT_NAME_LOWER=$(echo "$PROJECT_NAME" | tr '[:upper:]' '[:lower:]')
 read -p "$(echo -e ${YELLOW}Bundle ID iOS \(VD: com.company.myapp\): ${NC})" BUNDLE_ID_IOS
-BUNDLE_ID_IOS=${BUNDLE_ID_IOS:-"com.company.${PROJECT_NAME,,}"}
+BUNDLE_ID_IOS=${BUNDLE_ID_IOS:-"com.company.${PROJECT_NAME_LOWER}"}
 
 read -p "$(echo -e ${YELLOW}Package Name Android \(VD: com.company.myapp\): ${NC})" PACKAGE_NAME_ANDROID
 PACKAGE_NAME_ANDROID=${PACKAGE_NAME_ANDROID:-"$BUNDLE_ID_IOS"}

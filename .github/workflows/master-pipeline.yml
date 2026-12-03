@@ -19,15 +19,20 @@ on:
         type: string
         default: ""
       environment:
-        description: "Môi trường: development | staging | production"
+        description: "Môi trường: development | staging | production (để trống để tự nhận diện theo branch/tag)"
         required: false
         type: string
-        default: "production"
+        default: ""
       skip_tests:
         description: "Bỏ qua bước CI tests"
         required: false
         type: boolean
         default: false
+      strict_checks:
+        description: "Chặn pipeline khi ESLint / TypeScript / Jest lỗi (mặc định: true)"
+        required: false
+        type: boolean
+        default: true
       project_path:
         description: "Đường dẫn thư mục dự án chứa package.json (mặc định: auto-detect)"
         required: false
@@ -38,6 +43,16 @@ on:
         required: false
         type: boolean
         default: false
+      node_version:
+        description: "Phiên bản Node.js (mặc định: 22)"
+        required: false
+        type: string
+        default: "22"
+      pre_check_command:
+        description: "Lệnh chạy trước khi check/build (VD: 'yarn gen:tokens')"
+        required: false
+        type: string
+        default: ""
       web_url:
         description: "URL cài đặt Web (Landing Page)"
         required: false
@@ -79,6 +94,8 @@ on:
         required: false
       OTA_SERVER_URL:
         required: false
+      OTA_API_KEY:
+        required: false
       APP_STORE_CONNECT_API_KEY_KEY:
         required: false
       APP_STORE_CONNECT_API_KEY_KEY_ID:
@@ -101,6 +118,39 @@ env:
 
 jobs:
   # ──────────────────────────────────────────────────────────────────────────
+  # 0. RESOLVE CONTEXT — Tự động xác định môi trường theo Branch / Tag / Input
+  # ──────────────────────────────────────────────────────────────────────────
+  resolve-context:
+    name: "🧭 Resolve Pipeline Context"
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.ctx.outputs.environment }}
+    steps:
+      - name: Determine Target Environment
+        id: ctx
+        env:
+          INPUT_ENV: ${{ inputs.environment }}
+          GITHUB_REF_STR: ${{ github.ref }}
+        run: |
+          RESOLVED_ENV="$(echo "$INPUT_ENV" | tr '[:upper:]' '[:lower:]' | xargs)"
+          if [ -z "$RESOLVED_ENV" ]; then
+            if [[ "$GITHUB_REF_STR" == refs/tags/v* ]]; then
+              RESOLVED_ENV="production"
+            elif [ "$GITHUB_REF_STR" = "refs/heads/main" ] || [ "$GITHUB_REF_STR" = "refs/heads/master" ]; then
+              RESOLVED_ENV="staging"
+            else
+              RESOLVED_ENV="development"
+            fi
+          fi
+          case "$RESOLVED_ENV" in
+            prod|production) RESOLVED_ENV="production" ;;
+            beta|staging) RESOLVED_ENV="staging" ;;
+            dev|development|debug) RESOLVED_ENV="development" ;;
+          esac
+          echo "environment=$RESOLVED_ENV" >> "$GITHUB_OUTPUT"
+          echo "🌍 Resolved target environment: $RESOLVED_ENV (ref: $GITHUB_REF_STR)"
+
+  # ──────────────────────────────────────────────────────────────────────────
   # 1. CI — LINT, TYPE CHECK, UNIT TESTS (All branches & PRs)
   # ──────────────────────────────────────────────────────────────────────────
   ci-checks:
@@ -111,36 +161,98 @@ jobs:
       - name: Checkout Consumer App Repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ inputs.node_version }}
 
       - name: Resolve Project Root & Install Dependencies
+        env:
+          PRE_CHECK_CMD: ${{ inputs.pre_check_command }}
         run: |
           PROJECT_ROOT="${{ inputs.project_path }}"
           if [ "$PROJECT_ROOT" = "." ] && [ ! -f "package.json" ]; then
             FOUND_PKG=$(find . -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" 2>/dev/null | head -n 1)
             [ -n "$FOUND_PKG" ] && PROJECT_ROOT=$(dirname "$FOUND_PKG")
           fi
-          echo "PROJECT_ROOT=$PROJECT_ROOT" >> $GITHUB_ENV
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
           cd "$PROJECT_ROOT"
-          yarn install --frozen-lockfile 2>/dev/null || yarn install || npm install
+          if [ -f "yarn.lock" ]; then
+            yarn install --frozen-lockfile
+          elif [ -f "package-lock.json" ]; then
+            npm ci
+          else
+            npm install
+          fi
+          if [ -n "$PRE_CHECK_CMD" ]; then
+            echo "⚙️ Running pre-check command: $PRE_CHECK_CMD"
+            bash -c "$PRE_CHECK_CMD"
+          fi
 
       - name: ESLint — Code Quality Check
+        env:
+          STRICT_CHECKS: ${{ inputs.strict_checks }}
         run: |
           cd "$PROJECT_ROOT"
-          yarn lint 2>&1 || npm run lint 2>&1 || echo "⚠️ ESLint warnings found (non-blocking)"
+          HAS_LINT=$(node -e "const p=require('./package.json'); console.log(Boolean(p.scripts && p.scripts.lint))")
+          if [ "$HAS_LINT" != "true" ]; then
+            echo "ℹ️ Không có script 'lint' trong package.json — bỏ qua ESLint."
+            exit 0
+          fi
+          if [ -f "yarn.lock" ]; then
+            CMD="yarn lint"
+          else
+            CMD="npm run lint"
+          fi
+          if ! $CMD; then
+            if [ "$STRICT_CHECKS" = "true" ]; then
+              echo "❌ ESLint thất bại (strict_checks=true)."
+              exit 1
+            fi
+            echo "⚠️ ESLint có lỗi (non-blocking do strict_checks=false)."
+          fi
 
       - name: TypeScript — Type Safety Check
+        env:
+          STRICT_CHECKS: ${{ inputs.strict_checks }}
         run: |
           cd "$PROJECT_ROOT"
-          npx tsc --noEmit 2>&1 || echo "⚠️ TypeScript warnings found (non-blocking)"
+          if [ ! -f "tsconfig.json" ]; then
+            echo "ℹ️ Không tìm thấy tsconfig.json — bỏ qua TypeScript check."
+            exit 0
+          fi
+          if ! npx tsc --noEmit; then
+            if [ "$STRICT_CHECKS" = "true" ]; then
+              echo "❌ TypeScript type-check thất bại (strict_checks=true)."
+              exit 1
+            fi
+            echo "⚠️ TypeScript có lỗi (non-blocking do strict_checks=false)."
+          fi
 
       - name: Jest — Unit Tests & Coverage
+        env:
+          STRICT_CHECKS: ${{ inputs.strict_checks }}
         run: |
           cd "$PROJECT_ROOT"
-          yarn test --ci --coverage --passWithNoTests 2>&1 || npm test -- --passWithNoTests 2>&1 || echo "⚠️ Some tests failed (non-blocking)"
+          HAS_TEST=$(node -e "const p=require('./package.json'); console.log(Boolean(p.scripts && p.scripts.test))")
+          if [ "$HAS_TEST" != "true" ]; then
+            echo "ℹ️ Không có script 'test' trong package.json — bỏ qua Unit Tests."
+            exit 0
+          fi
+          if [ -f "yarn.lock" ]; then
+            TEST_OK=0
+            yarn test --ci --coverage --passWithNoTests || TEST_OK=$?
+          else
+            TEST_OK=0
+            npm test -- --ci --coverage --passWithNoTests || TEST_OK=$?
+          fi
+          if [ "$TEST_OK" -ne 0 ]; then
+            if [ "$STRICT_CHECKS" = "true" ]; then
+              echo "❌ Unit Tests thất bại (strict_checks=true)."
+              exit "$TEST_OK"
+            fi
+            echo "⚠️ Một số tests thất bại (non-blocking do strict_checks=false)."
+          fi
 
       - name: Upload Coverage Report
         if: always()
@@ -162,6 +274,8 @@ jobs:
     steps:
       - name: Checkout Consumer App Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Run Gitleaks Secret Scanning
         uses: gitleaks/gitleaks-action@v2
@@ -181,8 +295,8 @@ jobs:
   # ──────────────────────────────────────────────────────────────────────────
   build-android:
     name: "📦 Build Android Release"
-    if: github.event_name != 'pull_request'
-    needs: [ci-checks]
+    if: always() && github.event_name != 'pull_request' && (needs.ci-checks.result == 'success' || needs.ci-checks.result == 'skipped')
+    needs: [resolve-context, ci-checks]
     runs-on: ubuntu-latest
     outputs:
       web_url: ${{ steps.deploy_build.outputs.web_url }}
@@ -200,62 +314,78 @@ jobs:
           java-version: '17'
           cache: 'gradle'
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ inputs.node_version }}
 
       - name: Resolve Project Root & Dependencies
+        env:
+          PRE_CHECK_CMD: ${{ inputs.pre_check_command }}
         run: |
           PROJECT_ROOT="${{ inputs.project_path }}"
           if [ "$PROJECT_ROOT" = "." ] && [ ! -f "package.json" ]; then
             FOUND_PKG=$(find . -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" 2>/dev/null | head -n 1)
             [ -n "$FOUND_PKG" ] && PROJECT_ROOT=$(dirname "$FOUND_PKG")
           fi
-          echo "PROJECT_ROOT=$PROJECT_ROOT" >> $GITHUB_ENV
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
           cd "$PROJECT_ROOT"
-          yarn install --frozen-lockfile 2>/dev/null || yarn install || npm install
+          if [ -f "yarn.lock" ]; then
+            yarn install --frozen-lockfile
+          elif [ -f "package-lock.json" ]; then
+            npm ci
+          else
+            npm install
+          fi
+          if [ -n "$PRE_CHECK_CMD" ]; then
+            echo "⚙️ Running pre-check command: $PRE_CHECK_CMD"
+            bash -c "$PRE_CHECK_CMD"
+          fi
 
       - name: Build Android Release (APK & AAB)
         env:
+          EXPO_PUBLIC_APP_ENV: ${{ needs.resolve-context.outputs.environment }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          echo "🚀 Building Android Release Binaries..."
+          echo "🚀 Building Android Release Binaries (env: $EXPO_PUBLIC_APP_ENV)..."
           cd "$PROJECT_ROOT"
           echo "📁 Project root: $(pwd)"
           export NODE_PATH="$(pwd)/node_modules"
 
-          # Giải mã Keystore nếu có trong Secret
+          trap 'rm -f android/app/release.keystore 2>/dev/null || true' EXIT
+
+          if [ ! -f "android/gradlew" ]; then
+            echo "⚡ Running Expo prebuild for Android..."
+            npx expo prebuild --platform android --non-interactive
+          fi
+
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "🔑 Decoding Keystore for Android signing..."
             mkdir -p android/app
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore 2>/dev/null || true
-          fi
-
-          if [ ! -d "android" ]; then
-            echo "⚡ Running Expo prebuild for Android..."
-            npx expo prebuild --platform android --non-interactive || true
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
           fi
 
           if [ -f "android/gradlew" ]; then
             chmod +x android/gradlew
-            GRADLE_SIGNING=""
+            GRADLE_ARGS=(-p android assembleRelease bundleRelease --no-daemon)
             if [ -f "android/app/release.keystore" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ]; then
               echo "🔑 Injecting keystore credentials into Gradle..."
-              GRADLE_SIGNING="-Pandroid.injected.signing.store.file=$(pwd)/android/app/release.keystore -Pandroid.injected.signing.store.password=$ANDROID_KEYSTORE_PASSWORD -Pandroid.injected.signing.key.alias=${ANDROID_KEY_ALIAS:-release} -Pandroid.injected.signing.key.password=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+              GRADLE_ARGS+=(
+                "-Pandroid.injected.signing.store.file=$(pwd)/android/app/release.keystore"
+                "-Pandroid.injected.signing.store.password=$ANDROID_KEYSTORE_PASSWORD"
+                "-Pandroid.injected.signing.key.alias=${ANDROID_KEY_ALIAS:-release}"
+                "-Pandroid.injected.signing.key.password=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+              )
             fi
             echo "📦 Compiling Android assembleRelease (APK) & bundleRelease (AAB)..."
-            ./android/gradlew -p android assembleRelease bundleRelease --no-daemon $GRADLE_SIGNING
+            ./android/gradlew "${GRADLE_ARGS[@]}"
           else
             echo "❌ Không tìm thấy android/gradlew để build Android!"
             exit 1
           fi
-
-          # Dọn dẹp keystore sau khi compile
-          rm -f android/app/release.keystore 2>/dev/null || true
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
@@ -263,7 +393,7 @@ jobs:
         with:
           name: android-release-apk
           path: "**/android/app/build/outputs/apk/release/*.apk"
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: warn
 
       - name: Upload Android AAB Artifact (Google Play Store)
@@ -272,24 +402,27 @@ jobs:
         with:
           name: android-release-aab
           path: "**/android/app/build/outputs/bundle/release/*.aab"
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: warn
 
       - name: Deploy Build to OTA Portal & AWS S3
         id: deploy_build
-        if: inputs.environment != 'production'
+        if: needs.resolve-context.outputs.environment != 'production'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_S3_BUCKET: ${{ secrets.AWS_S3_BUCKET }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           OTA_SERVER_URL: ${{ secrets.OTA_SERVER_URL }}
+          OTA_API_KEY: ${{ secrets.OTA_API_KEY }}
           APP_NAME: ${{ inputs.app_name }}
-          ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_BUNDLE_ID: ${{ inputs.bundle_id }}
+          ENVIRONMENT: ${{ needs.resolve-context.outputs.environment }}
           ACTOR: ${{ github.actor }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
+          cd "$PROJECT_ROOT"
           SOURCE_APK=$(find . -name "*.apk" -not -path "*/node_modules/*" | head -n 1)
           if [ -z "$SOURCE_APK" ]; then
             echo "⚠️ Không tìm thấy file APK để upload!"
@@ -297,32 +430,34 @@ jobs:
           fi
           echo "📦 Source APK: $SOURCE_APK"
 
-          # Fallback default OTA Server nếu chưa cấu hình trong Secrets
-          OTA_SERVER_URL="${OTA_SERVER_URL:-https://mobile-cicd-admin.onrender.com}"
-          AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-AKIATBBVFVADPTXIZ7HW}"
-          AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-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}"
-          AWS_S3_BUCKET="${AWS_S3_BUCKET:-amzn-s3-cryptovault}"
-          AWS_REGION="${AWS_REGION:-ap-southeast-2}"
-
-          # 1. Đẩy lên OTA Distribution Server
+          # 1. Đẩy lên OTA Distribution Server (chỉ khi đã cấu hình OTA_SERVER_URL)
           if [ -n "$OTA_SERVER_URL" ]; then
             echo "🚀 Đang tải APK lên OTA Distribution Server: $OTA_SERVER_URL..."
             NOTE="${COMMIT_MSG:-Bản build $ENVIRONMENT từ CI/CD}"
 
             # Xác định Bundle ID động (Ưu tiên input -> app.json -> build.gradle -> slug)
-            APP_BUNDLE_ID="${{ inputs.bundle_id }}"
+            APP_BUNDLE_ID="$INPUT_BUNDLE_ID"
             if [ -z "$APP_BUNDLE_ID" ] && [ -f "app.json" ]; then
               APP_BUNDLE_ID=$(python3 -c "import json; d=json.load(open('app.json')); print(d.get('expo',{}).get('android',{}).get('package') or d.get('expo',{}).get('ios',{}).get('bundleIdentifier') or '')" 2>/dev/null || echo "")
             fi
             if [ -z "$APP_BUNDLE_ID" ] && [ -f "android/app/build.gradle" ]; then
               APP_BUNDLE_ID=$(grep -oE 'applicationId\s+["'"'"'][^"'"'"']+["'"'"']' android/app/build.gradle | head -n 1 | awk '{print $2}' | tr -d '"'"'"' || echo "")
             fi
-            [ -z "$APP_BUNDLE_ID" ] && APP_BUNDLE_ID="com.$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '.')"
-            [ -z "$APP_BUNDLE_ID" ] && APP_BUNDLE_ID="com.mobileapp"
+            if [ -z "$APP_BUNDLE_ID" ]; then
+              SLUG_ID=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '.' | sed 's/^\.//;s/\.$//')
+              APP_BUNDLE_ID="com.${SLUG_ID:-mobileapp}"
+            fi
 
             echo "📱 Application Bundle ID: $APP_BUNDLE_ID"
 
-            OTA_RESP=$(curl -s --connect-timeout 60 --max-time 180 --retry 3 -X POST "$OTA_SERVER_URL/api/ota/upload" \
+            CURL_HEADERS=()
+            if [ -n "$OTA_API_KEY" ]; then
+              CURL_HEADERS+=(-H "x-api-key: $OTA_API_KEY")
+            fi
+
+            OTA_RESP=$(curl -sS -w "\n%{http_code}" --connect-timeout 60 --max-time 180 --retry 3 \
+              -X POST "${OTA_SERVER_URL%/}/api/ota/upload" \
+              "${CURL_HEADERS[@]}" \
               -F "file=@$SOURCE_APK" \
               --form-string "appName=$APP_NAME" \
               --form-string "platform=android" \
@@ -331,62 +466,95 @@ jobs:
               --form-string "flavor=$ENVIRONMENT" \
               --form-string "message=$NOTE" \
               --form-string "author=@$ACTOR" \
-              --form-string "branch=$REF_NAME" || true)
-            WEB_INSTALL_URL=$(echo "$OTA_RESP" | grep -o '"webInstallUrl":"[^"]*' | cut -d'"' -f4 || true)
-            if [ -n "$WEB_INSTALL_URL" ]; then
-              echo "web_url=$WEB_INSTALL_URL" >> $GITHUB_OUTPUT
-              echo "✅ OTA Web Install URL: $WEB_INSTALL_URL"
+              --form-string "branch=$REF_NAME")
+
+            OTA_STATUS=$(echo "$OTA_RESP" | tail -n 1)
+            OTA_BODY=$(echo "$OTA_RESP" | sed '$d')
+
+            if [ "$OTA_STATUS" -ge 200 ] && [ "$OTA_STATUS" -lt 300 ]; then
+              WEB_INSTALL_URL=$(printf '%s' "$OTA_BODY" | python3 -c "import sys, json; d=json.load(sys.stdin); print((d.get('data') or {}).get('webInstallUrl') or '')" 2>/dev/null || true)
+              if [ -n "$WEB_INSTALL_URL" ]; then
+                echo "web_url=$WEB_INSTALL_URL" >> "$GITHUB_OUTPUT"
+                echo "✅ OTA Web Install URL: $WEB_INSTALL_URL"
+              fi
+            else
+              echo "❌ OTA upload thất bại (HTTP $OTA_STATUS): $OTA_BODY"
+              exit 1
             fi
+          else
+            echo "ℹ️ OTA_SERVER_URL chưa được cấu hình trong GitHub Secrets — bỏ qua upload OTA."
           fi
 
-          # 2. Đẩy lên AWS S3 Web Store nếu có S3 Credentials
+          # 2. Đẩy lên AWS S3 (chỉ khi đủ AWS secrets — KHÔNG dùng key hardcode)
           if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ] && [ -n "$AWS_S3_BUCKET" ]; then
-            export AWS_REGION="${AWS_REGION:-ap-southeast-2}"
+            export AWS_DEFAULT_REGION="${AWS_REGION:-ap-southeast-2}"
             echo "🚀 Uploading $APP_NAME ($ENVIRONMENT) build to AWS S3 Bucket: $AWS_S3_BUCKET..."
-            aws configure set aws_access_key_id "$AWS_ACCESS_KEY_ID"
-            aws configure set aws_secret_access_key "$AWS_SECRET_ACCESS_KEY"
-            aws configure set default.region "$AWS_REGION"
-            
-            APP_SLUG=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-')
+            APP_SLUG=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-//;s/-$//')
             SHORT_SHA="${GITHUB_SHA:0:7}"
             DEST_PATH="s3://${AWS_S3_BUCKET}/builds/android/${APP_SLUG}-${ENVIRONMENT}-${SHORT_SHA}.apk"
-            aws s3 cp "$SOURCE_APK" "$DEST_PATH" || echo "⚠️ AWS S3 upload failed (non-blocking)"
-            S3_DIRECT_URL="https://${AWS_S3_BUCKET}.s3.${AWS_REGION}.amazonaws.com/builds/android/${APP_SLUG}-${ENVIRONMENT}-${SHORT_SHA}.apk"
-            echo "s3_url=$S3_DIRECT_URL" >> $GITHUB_OUTPUT
+            aws s3 cp "$SOURCE_APK" "$DEST_PATH"
+            S3_DIRECT_URL="https://${AWS_S3_BUCKET}.s3.${AWS_DEFAULT_REGION}.amazonaws.com/builds/android/${APP_SLUG}-${ENVIRONMENT}-${SHORT_SHA}.apk"
+            echo "s3_url=$S3_DIRECT_URL" >> "$GITHUB_OUTPUT"
             echo "✅ Đã tải file APK lên S3: $DEST_PATH"
+          else
+            echo "ℹ️ AWS S3 secrets chưa được cấu hình đầy đủ — bỏ qua upload S3 trực tiếp."
           fi
 
-      - name: Deploy AAB to Google Play Store (Production Track)
-        if: inputs.environment == 'production'
+  # ──────────────────────────────────────────────────────────────────────────
+  # 3a. DEPLOY ANDROID TO GOOGLE PLAY (Production + Dual Approval Environment)
+  # ──────────────────────────────────────────────────────────────────────────
+  deploy-google-play:
+    name: "🏪 Deploy Android to Google Play (Production)"
+    if: github.event_name != 'pull_request' && needs.resolve-context.outputs.environment == 'production'
+    needs: [resolve-context, build-android]
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Download Android AAB Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-aab
+          path: ./artifacts
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2'
+
+      - name: Deploy AAB to Google Play Store (Production Draft)
         env:
           GPLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GPLAY_SERVICE_ACCOUNT_JSON }}
         run: |
-          SOURCE_AAB=$(find . -name "*.aab" -not -path "*/node_modules/*" | head -n 1)
-          if [ -n "$GPLAY_SERVICE_ACCOUNT_JSON" ] && [ -n "$SOURCE_AAB" ]; then
-            echo "🚀 Đang tiến hành upload AAB lên Google Play Console..."
-            echo "$GPLAY_SERVICE_ACCOUNT_JSON" > /tmp/gplay_key.json
-            gem install fastlane --no-document 2>/dev/null || true
-            fastlane run upload_to_play_store \
-              json_key:"/tmp/gplay_key.json" \
-              track:"production" \
-              release_status:"draft" \
-              aab:"$SOURCE_AAB" \
-              skip_upload_screenshots:true \
-              skip_upload_images:true \
-              skip_upload_metadata:true || echo "⚠️ Upload Google Play thất bại"
-            rm -f /tmp/gplay_key.json
-            echo "🎉 Upload Google Play Production Track hoàn tất!"
-          else
-            echo "ℹ️ GPLAY_SERVICE_ACCOUNT_JSON chưa được cấu hình. Bỏ qua upload Google Play."
+          SOURCE_AAB=$(find ./artifacts -name "*.aab" | head -n 1)
+          if [ -z "$SOURCE_AAB" ]; then
+            echo "❌ Không tìm thấy file AAB để đẩy lên Google Play Console!"
+            exit 1
           fi
+          if [ -z "$GPLAY_SERVICE_ACCOUNT_JSON" ]; then
+            echo "ℹ️ GPLAY_SERVICE_ACCOUNT_JSON chưa được cấu hình. Bỏ qua upload Google Play."
+            exit 0
+          fi
+          trap 'rm -f /tmp/gplay_key.json' EXIT
+          echo "🚀 Đang tiến hành upload AAB lên Google Play Console..."
+          printf '%s' "$GPLAY_SERVICE_ACCOUNT_JSON" > /tmp/gplay_key.json
+          gem install fastlane --no-document
+          fastlane run upload_to_play_store \
+            json_key:"/tmp/gplay_key.json" \
+            track:"production" \
+            release_status:"draft" \
+            aab:"$SOURCE_AAB" \
+            skip_upload_screenshots:true \
+            skip_upload_images:true \
+            skip_upload_metadata:true
+          echo "🎉 Upload Google Play Production Track (Draft) hoàn tất!"
 
   # ──────────────────────────────────────────────────────────────────────────
-  # 3b. BUILD — IOS RELEASE & TESTFLIGHT (macOS Runner)
+  # 3b. BUILD — IOS RELEASE (macOS Runner)
   # ──────────────────────────────────────────────────────────────────────────
   build-ios:
-    name: "🍏 Build iOS Release & TestFlight"
-    if: github.event_name != 'pull_request' && (inputs.build_ios == true || startsWith(github.ref, 'refs/tags/v'))
-    needs: [ci-checks]
+    name: "🍏 Build iOS Release"
+    if: always() && github.event_name != 'pull_request' && (needs.ci-checks.result == 'success' || needs.ci-checks.result == 'skipped') && (inputs.build_ios == true || startsWith(github.ref, 'refs/tags/v'))
+    needs: [resolve-context, ci-checks]
     runs-on: macos-14
     steps:
       - name: Checkout Consumer App Repository
@@ -394,10 +562,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ inputs.node_version }}
 
       - name: Setup Ruby & Fastlane
         uses: ruby/setup-ruby@v1
@@ -406,15 +574,37 @@ jobs:
           bundler-cache: true
 
       - name: Resolve Project Root & Dependencies
+        env:
+          PRE_CHECK_CMD: ${{ inputs.pre_check_command }}
         run: |
           PROJECT_ROOT="${{ inputs.project_path }}"
           if [ "$PROJECT_ROOT" = "." ] && [ ! -f "package.json" ]; then
             FOUND_PKG=$(find . -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" 2>/dev/null | head -n 1)
             [ -n "$FOUND_PKG" ] && PROJECT_ROOT=$(dirname "$FOUND_PKG")
           fi
-          echo "PROJECT_ROOT=$PROJECT_ROOT" >> $GITHUB_ENV
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
           cd "$PROJECT_ROOT"
-          yarn install --frozen-lockfile 2>/dev/null || yarn install || npm install
+          if [ -f "yarn.lock" ]; then
+            yarn install --frozen-lockfile
+          elif [ -f "package-lock.json" ]; then
+            npm ci
+          else
+            npm install
+          fi
+          if [ -n "$PRE_CHECK_CMD" ]; then
+            echo "⚙️ Running pre-check command: $PRE_CHECK_CMD"
+            bash -c "$PRE_CHECK_CMD"
+          fi
+
+      - name: Expo Prebuild (iOS, if needed)
+        env:
+          EXPO_PUBLIC_APP_ENV: ${{ needs.resolve-context.outputs.environment }}
+        run: |
+          cd "$PROJECT_ROOT"
+          if [ ! -d "ios" ] && grep -q '"expo"' package.json 2>/dev/null; then
+            echo "⚡ Running Expo prebuild for iOS (env: $EXPO_PUBLIC_APP_ENV)..."
+            npx expo prebuild --platform ios --non-interactive
+          fi
 
       - name: CocoaPods Install
         run: |
@@ -433,13 +623,13 @@ jobs:
           if [ -n "$APPLE_CERTIFICATE_BASE64" ]; then
             echo "🔑 Importing Apple Distribution Certificate..."
             CERT_PATH=/tmp/build_cert.p12
+            trap 'rm -f "$CERT_PATH"' EXIT
             echo "$APPLE_CERTIFICATE_BASE64" | base64 -d > "$CERT_PATH"
             security create-keychain -p "" build.keychain
             security default-keychain -s build.keychain
             security unlock-keychain -p "" build.keychain
             security import "$CERT_PATH" -k build.keychain -P "${APPLE_CERTIFICATE_PASSWORD:-}" -T /usr/bin/codesign
             security set-key-partition-list -S apple-tool:,apple: -s -k "" build.keychain
-            rm -f "$CERT_PATH"
           fi
           if [ -n "$PROVISIONING_PROFILE_BASE64" ]; then
             echo "📋 Installing Provisioning Profile..."
@@ -447,13 +637,12 @@ jobs:
             echo "$PROVISIONING_PROFILE_BASE64" | base64 -d > ~/Library/MobileDevice/Provisioning\ Profiles/profile.mobileprovision
           fi
 
-      - name: Build iOS IPA & Deploy
+      - name: Build iOS IPA
         env:
-          APP_STORE_CONNECT_API_KEY_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_KEY }}
-          APP_STORE_CONNECT_API_KEY_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_KEY_ID }}
-          APP_STORE_CONNECT_API_KEY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }}
           OTA_SERVER_URL: ${{ secrets.OTA_SERVER_URL }}
-          ENVIRONMENT: ${{ inputs.environment }}
+          OTA_API_KEY: ${{ secrets.OTA_API_KEY }}
+          ENVIRONMENT: ${{ needs.resolve-context.outputs.environment }}
+          BUILD_ENV: ${{ needs.resolve-context.outputs.environment }}
           ACTOR: ${{ github.actor }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
@@ -466,15 +655,31 @@ jobs:
           cd ios
 
           if [ -f "fastlane/Fastfile" ] || [ -f "Fastfile" ]; then
-            if [ "$ENVIRONMENT" = "production" ] && [ -n "$APP_STORE_CONNECT_API_KEY_KEY" ]; then
-              echo "🚀 Đang build & upload TestFlight / App Store..."
-              bundle exec fastlane beta_testflight || fastlane beta_testflight
+            if [ "$ENVIRONMENT" = "production" ]; then
+              echo "📦 Đang đóng gói iOS IPA cho Production (App Store / TestFlight)..."
+              if [ -f "Gemfile" ]; then
+                bundle exec fastlane gym --export_method app-store --output_directory build
+              else
+                fastlane gym --export_method app-store --output_directory build
+              fi
             else
-              echo "📦 Đang build Ad-Hoc / OTA Distribution..."
-              bundle exec fastlane app_distribution || fastlane app_distribution || \
-              (echo "⚡ Fallback xcodebuild..." && \
-               xcodebuild -workspace *.xcworkspace -scheme * -configuration Release -archivePath build/App.xcarchive archive -allowProvisioningUpdates || true)
+              echo "📦 Đang build Ad-Hoc & phân phối OTA..."
+              if [ -f "Gemfile" ]; then
+                bundle exec fastlane app_distribution
+              else
+                fastlane app_distribution
+              fi
             fi
+          else
+            WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
+            XCODEPROJ=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
+            SCHEME=$(basename "$XCODEPROJ" .xcodeproj)
+            if [ -z "$WORKSPACE" ] || [ -z "$SCHEME" ]; then
+              echo "❌ Không tìm thấy .xcworkspace hoặc .xcodeproj để build iOS!"
+              exit 1
+            fi
+            echo "⚡ Building via xcodebuild (workspace: $WORKSPACE, scheme: $SCHEME)..."
+            xcodebuild -workspace "$WORKSPACE" -scheme "$SCHEME" -configuration Release -archivePath build/App.xcarchive archive
           fi
 
       - name: Upload iOS IPA Artifact
@@ -483,19 +688,73 @@ jobs:
         with:
           name: ios-release-ipa
           path: "**/ios/build/*.ipa"
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: warn
 
   # ──────────────────────────────────────────────────────────────────────────
-  # 4. NOTIFY SLACK & TEAMS RICH CARDS (with Buttons)
+  # 3c. DEPLOY IOS TO TESTFLIGHT (Production + Dual Approval Environment)
+  # ──────────────────────────────────────────────────────────────────────────
+  deploy-ios-testflight:
+    name: "✈️ Deploy iOS to TestFlight (Production)"
+    if: github.event_name != 'pull_request' && needs.resolve-context.outputs.environment == 'production' && (inputs.build_ios == true || startsWith(github.ref, 'refs/tags/v'))
+    needs: [resolve-context, build-ios]
+    runs-on: macos-14
+    environment: production
+    steps:
+      - name: Download iOS IPA Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-release-ipa
+          path: ./artifacts
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2'
+
+      - name: Upload IPA to Apple TestFlight
+        env:
+          APP_STORE_CONNECT_API_KEY_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_KEY }}
+          APP_STORE_CONNECT_API_KEY_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_KEY_ID }}
+          APP_STORE_CONNECT_API_KEY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }}
+        run: |
+          SOURCE_IPA=$(find ./artifacts -name "*.ipa" | head -n 1)
+          if [ -z "$SOURCE_IPA" ]; then
+            echo "❌ Không tìm thấy file IPA để upload TestFlight!"
+            exit 1
+          fi
+          if [ -z "$APP_STORE_CONNECT_API_KEY_KEY" ] || [ -z "$APP_STORE_CONNECT_API_KEY_KEY_ID" ] || [ -z "$APP_STORE_CONNECT_API_KEY_ISSUER_ID" ]; then
+            echo "ℹ️ Thiếu App Store Connect API Key secrets. Bỏ qua upload TestFlight."
+            exit 0
+          fi
+          trap 'rm -f /tmp/asc_api_key.json' EXIT
+          python3 - <<'PYEOF'
+          import json, os
+          data = {
+              "key_id": os.environ["APP_STORE_CONNECT_API_KEY_KEY_ID"],
+              "issuer_id": os.environ["APP_STORE_CONNECT_API_KEY_ISSUER_ID"],
+              "key": os.environ["APP_STORE_CONNECT_API_KEY_KEY"],
+          }
+          with open("/tmp/asc_api_key.json", "w", encoding="utf-8") as f:
+              json.dump(data, f)
+          PYEOF
+          gem install fastlane --no-document
+          fastlane run upload_to_testflight \
+            ipa:"$SOURCE_IPA" \
+            api_key_path:"/tmp/asc_api_key.json" \
+            skip_waiting_for_build_processing:true
+          echo "🎉 Upload Apple TestFlight hoàn tất!"
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 4. NOTIFY SLACK, TEAMS & TELEGRAM (Safe JSON Serialization)
   # ──────────────────────────────────────────────────────────────────────────
   notify:
     name: "📢 Admin Reusable Notify"
     runs-on: ubuntu-latest
-    needs: [ci-checks, build-android, build-ios]
+    needs: [resolve-context, ci-checks, build-android, deploy-google-play, build-ios, deploy-ios-testflight]
     if: always() && github.event_name != 'pull_request'
     steps:
-      - name: Send Slack, Teams & Telegram Rich Notifications with Buttons
+      - name: Send Slack, Teams & Telegram Rich Notifications
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
@@ -506,217 +765,226 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           CI_RESULT: ${{ needs.ci-checks.result }}
           BUILD_RESULT: ${{ needs.build-android.result }}
+          GPLAY_RESULT: ${{ needs.deploy-google-play.result }}
           IOS_RESULT: ${{ needs.build-ios.result }}
+          TESTFLIGHT_RESULT: ${{ needs.deploy-ios-testflight.result }}
           ACTOR: ${{ github.actor }}
           COMMIT_SHA: ${{ github.sha }}
-          ENVIRONMENT: ${{ inputs.environment }}
+          ENVIRONMENT: ${{ needs.resolve-context.outputs.environment }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           RUN_NUMBER: ${{ github.run_number }}
           WEB_URL: ${{ needs.build-android.outputs.web_url || inputs.web_url }}
           S3_URL: ${{ needs.build-android.outputs.s3_url || inputs.s3_url }}
         run: |
-          STATUS="SUCCESS"
-          COLOR="#36a64f"
-          EMOJI="✅"
-          STYLE="primary"
-          if [ "$CI_RESULT" = "failure" ] || [ "$BUILD_RESULT" = "failure" ] || [ "$IOS_RESULT" = "failure" ]; then
-            STATUS="FAILURE"
-            COLOR="#E01E5A"
-            EMOJI="❌"
-            STYLE="danger"
-          elif [ "$CI_RESULT" = "cancelled" ] || [ "$BUILD_RESULT" = "cancelled" ] || [ "$IOS_RESULT" = "cancelled" ]; then
-            STATUS="CANCELLED"
-            COLOR="#808080"
-            EMOJI="⏹️"
-          elif [ "$CI_RESULT" = "skipped" ] && [ "$BUILD_RESULT" = "skipped" ] && ([ "$IOS_RESULT" = "skipped" ] || [ -z "$IOS_RESULT" ]); then
-            STATUS="SKIPPED"
-            COLOR="#ECB22E"
-            EMOJI="⏭️"
-          fi
+          python3 - <<'PYEOF'
+          import html
+          import json
+          import os
+          import urllib.request
 
-          SHORT_SHA="${COMMIT_SHA:0:7}"
+          def post_json(url, payload, label):
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      print(f"✅ {label} notification sent (HTTP {resp.status})")
+              except Exception as exc:
+                  print(f"⚠️ {label} send failed (non-blocking): {exc}")
 
-          echo "📢 Preparing Rich Notification for $APP_NAME ($REF_NAME)..."
-          echo "📌 Environment: $ENVIRONMENT"
-          echo "📌 CI: $CI_RESULT | Android: $BUILD_RESULT | iOS: $IOS_RESULT"
+          app_name = os.environ.get("APP_NAME") or "MobileApp"
+          ref_name = os.environ.get("REF_NAME") or "unknown"
+          env_name = os.environ.get("ENVIRONMENT") or "development"
+          actor = os.environ.get("ACTOR") or "developer"
+          short_sha = (os.environ.get("COMMIT_SHA") or "")[:7]
+          run_url = os.environ.get("RUN_URL") or ""
+          repo_url = os.environ.get("REPO_URL") or ""
+          run_number = os.environ.get("RUN_NUMBER") or "1"
+          web_url = os.environ.get("WEB_URL") or ""
+          s3_url = os.environ.get("S3_URL") or ""
 
-          # ── 1. SLACK BLOCK KIT WITH BUTTONS ──
-          if [ -n "$SLACK_WEBHOOK_URL" ]; then
-            echo "💬 Sending Slack Block Kit with Buttons..."
-            curl -s -X POST "$SLACK_WEBHOOK_URL" -H "Content-Type: application/json" -d '{
-              "attachments": [
-                {
-                  "color": "'"$COLOR"'",
-                  "blocks": [
-                    {
-                      "type": "header",
-                      "text": { "type": "plain_text", "text": "'"$EMOJI"' '"$APP_NAME"' — '"$STATUS"'", "emoji": true }
-                    },
-                    {
-                      "type": "section",
-                      "fields": [
-                        { "type": "mrkdwn", "text": "*🏷️ App:*\n`'"$APP_NAME"'`" },
-                        { "type": "mrkdwn", "text": "*🌿 Branch:*\n`'"$REF_NAME"'`" },
-                        { "type": "mrkdwn", "text": "*🌍 Environment:*\n`'"$ENVIRONMENT"'`" },
-                        { "type": "mrkdwn", "text": "*👤 Actor:*\n@'"$ACTOR"'" },
-                        { "type": "mrkdwn", "text": "*🧪 CI Tests:*\n'"$CI_RESULT"'" },
-                        { "type": "mrkdwn", "text": "*🤖 Android Build:*\n'"$BUILD_RESULT"'" },
-                        { "type": "mrkdwn", "text": "*🍏 iOS Build:*\n'"$IOS_RESULT"'" }
-                      ]
-                    },
-                    {
-                      "type": "context",
-                      "elements": [
-                        { "type": "mrkdwn", "text": "Commit: `'"$SHORT_SHA"'` | Pipeline: <'"$RUN_URL"'|#'"${{ github.run_number }}"'>" }
-                      ]
-                    },
-                    {
-                      "type": "divider"
-                    },
-                    {
-                      "type": "actions",
-                      "elements": [
-                        {
-                          "type": "button",
-                          "text": { "type": "plain_text", "text": "📋 View Logs", "emoji": true },
-                          "url": "'"$RUN_URL"'",
-                          "style": "'"$STYLE"'"
-                        },
-                        {
-                          "type": "button",
-                          "text": { "type": "plain_text", "text": "📦 Repository", "emoji": true },
-                          "url": "'"$REPO_URL"'"
-                        },
-                        {
-                          "type": "button",
-                          "text": { "type": "plain_text", "text": "🔄 Re-run", "emoji": true },
-                          "url": "'"$RUN_URL"'"
-                        }
-                      ]
-                    }
+          results = {
+              "ci": os.environ.get("CI_RESULT") or "skipped",
+              "android": os.environ.get("BUILD_RESULT") or "skipped",
+              "gplay": os.environ.get("GPLAY_RESULT") or "skipped",
+              "ios": os.environ.get("IOS_RESULT") or "skipped",
+              "testflight": os.environ.get("TESTFLIGHT_RESULT") or "skipped",
+          }
+
+          all_vals = list(results.values())
+          if "failure" in all_vals:
+              status, color, emoji, style = "FAILURE", "#E01E5A", "❌", "danger"
+          elif "cancelled" in all_vals:
+              status, color, emoji, style = "CANCELLED", "#808080", "⏹️", "primary"
+          elif all(v in ("skipped", "") for v in all_vals):
+              status, color, emoji, style = "SKIPPED", "#ECB22E", "⏭️", "primary"
+          else:
+              status, color, emoji, style = "SUCCESS", "#36a64f", "✅", "primary"
+
+          print(f"📢 Preparing Rich Notification for {app_name} ({ref_name}) [{env_name}] -> {status}")
+
+          # 1. SLACK BLOCK KIT
+          slack_url = os.environ.get("SLACK_WEBHOOK_URL")
+          if slack_url:
+              actions = [
+                  {
+                      "type": "button",
+                      "text": {"type": "plain_text", "text": "📋 View Logs", "emoji": True},
+                      "url": run_url,
+                      "style": style,
+                  },
+                  {
+                      "type": "button",
+                      "text": {"type": "plain_text", "text": "📦 Repository", "emoji": True},
+                      "url": repo_url,
+                  },
+              ]
+              if web_url:
+                  actions.insert(0, {
+                      "type": "button",
+                      "text": {"type": "plain_text", "text": "🌐 Link Web", "emoji": True},
+                      "url": web_url,
+                  })
+              if s3_url:
+                  actions.insert(1 if web_url else 0, {
+                      "type": "button",
+                      "text": {"type": "plain_text", "text": "📦 Link S3", "emoji": True},
+                      "url": s3_url,
+                  })
+
+              slack_payload = {
+                  "attachments": [
+                      {
+                          "color": color,
+                          "blocks": [
+                              {
+                                  "type": "header",
+                                  "text": {
+                                      "type": "plain_text",
+                                      "text": f"{emoji} {app_name} — {status}",
+                                      "emoji": True,
+                                  },
+                              },
+                              {
+                                  "type": "section",
+                                  "fields": [
+                                      {"type": "mrkdwn", "text": f"*🏷️ App:*\n`{app_name}`"},
+                                      {"type": "mrkdwn", "text": f"*🌿 Branch/Tag:*\n`{ref_name}`"},
+                                      {"type": "mrkdwn", "text": f"*🌍 Environment:*\n`{env_name}`"},
+                                      {"type": "mrkdwn", "text": f"*👤 Actor:*\n@{actor}"},
+                                      {"type": "mrkdwn", "text": f"*🧪 CI Tests:*\n{results['ci']}"},
+                                      {"type": "mrkdwn", "text": f"*🤖 Android Build:*\n{results['android']}"},
+                                      {"type": "mrkdwn", "text": f"*🍏 iOS Build:*\n{results['ios']}"},
+                                      {"type": "mrkdwn", "text": f"*🏪 Store Deploy:*\nGP: {results['gplay']} | TF: {results['testflight']}"},
+                                  ],
+                              },
+                              {
+                                  "type": "context",
+                                  "elements": [
+                                      {
+                                          "type": "mrkdwn",
+                                          "text": f"Commit: `{short_sha}` | Pipeline: <{run_url}|#{run_number}>",
+                                      }
+                                  ],
+                              },
+                              {"type": "divider"},
+                              {"type": "actions", "elements": actions},
+                          ],
+                      }
                   ]
-                }
+              }
+              post_json(slack_url, slack_payload, "Slack")
+          else:
+              print("ℹ️ SLACK_WEBHOOK_URL chưa được khai báo.")
+
+          # 2. MICROSOFT TEAMS
+          teams_url = os.environ.get("TEAMS_WEBHOOK_URL")
+          if teams_url:
+              teams_actions = [
+                  {"@type": "OpenUri", "name": "📋 View Logs", "targets": [{"os": "default", "uri": run_url}]},
+                  {"@type": "OpenUri", "name": "📦 Repository", "targets": [{"os": "default", "uri": repo_url}]},
               ]
-            }' || echo "⚠️ Slack send failed (non-blocking)"
-          else
-            echo "ℹ️ SLACK_WEBHOOK_URL chưa được khai báo trong GitHub Secrets."
-          fi
+              if web_url:
+                  teams_actions.insert(0, {"@type": "OpenUri", "name": "🌐 Link Web", "targets": [{"os": "default", "uri": web_url}]})
+              if s3_url:
+                  teams_actions.insert(1 if web_url else 0, {"@type": "OpenUri", "name": "📦 Link S3", "targets": [{"os": "default", "uri": s3_url}]})
 
-          # ── 2. TEAMS ADAPTIVE CARD WITH BUTTONS ──
-          if [ -n "$TEAMS_WEBHOOK_URL" ]; then
-            echo "💬 Sending Teams Adaptive Card with Buttons..."
-            curl -s -X POST "$TEAMS_WEBHOOK_URL" -H "Content-Type: application/json" -d '{
-              "@type": "MessageCard",
-              "@context": "http://schema.org/extensions",
-              "themeColor": "'"${COLOR//#/}"'",
-              "summary": "'"$APP_NAME"' CI/CD '"$STATUS"'",
-              "sections": [{
-                "activityTitle": "'"$EMOJI"' '"$APP_NAME"' — CI/CD Pipeline '"$STATUS"'",
-                "activitySubtitle": "Ref: '"$REF_NAME"' | Env: '"$ENVIRONMENT"' | By '"$ACTOR"'",
-                "facts": [
-                  { "name": "App Name", "value": "'"$APP_NAME"'" },
-                  { "name": "Branch / Tag", "value": "'"$REF_NAME"'" },
-                  { "name": "Environment", "value": "'"$ENVIRONMENT"'" },
-                  { "name": "CI Tests", "value": "'"$CI_RESULT"'" },
-                  { "name": "Android Build", "value": "'"$BUILD_RESULT"'" },
-                  { "name": "iOS Build", "value": "'"$IOS_RESULT"'" },
-                  { "name": "Status", "value": "'"$STATUS"'" }
-                ],
-                "markdown": true
-              }],
-              "potentialAction": [
-                {
-                  "@type": "OpenUri",
-                  "name": "📋 View Logs",
-                  "targets": [{ "os": "default", "uri": "'"$RUN_URL"'" }]
-                },
-                {
-                  "@type": "OpenUri",
-                  "name": "📦 Repository",
-                  "targets": [{ "os": "default", "uri": "'"$REPO_URL"'" }]
-                }
-              ]
-            }' || echo "⚠️ Teams send failed (non-blocking)"
-          else
-            echo "ℹ️ TEAMS_WEBHOOK_URL chưa được khai báo trong GitHub Secrets."
-          fi
+              teams_payload = {
+                  "@type": "MessageCard",
+                  "@context": "http://schema.org/extensions",
+                  "themeColor": color.lstrip("#"),
+                  "summary": f"{app_name} CI/CD {status}",
+                  "sections": [
+                      {
+                          "activityTitle": f"{emoji} {app_name} — CI/CD Pipeline {status}",
+                          "activitySubtitle": f"Ref: {ref_name} | Env: {env_name} | By {actor}",
+                          "facts": [
+                              {"name": "App Name", "value": app_name},
+                              {"name": "Branch / Tag", "value": ref_name},
+                              {"name": "Environment", "value": env_name},
+                              {"name": "CI Tests", "value": results["ci"]},
+                              {"name": "Android Build", "value": results["android"]},
+                              {"name": "iOS Build", "value": results["ios"]},
+                              {"name": "Google Play", "value": results["gplay"]},
+                              {"name": "TestFlight", "value": results["testflight"]},
+                              {"name": "Status", "value": status},
+                          ],
+                          "markdown": True,
+                      }
+                  ],
+                  "potentialAction": teams_actions,
+              }
+              post_json(teams_url, teams_payload, "Teams")
+          else:
+              print("ℹ️ TEAMS_WEBHOOK_URL chưa được khai báo.")
 
-          # ── 3. TELEGRAM RICH CARD WITH INLINE BUTTONS ──
-          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-            echo "💬 Sending Telegram Rich Notification with Buttons..."
-            python3 -c "
-            import urllib.request, json, os
+          # 3. TELEGRAM
+          tg_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+          tg_chat = os.environ.get("TELEGRAM_CHAT_ID")
+          tg_thread = os.environ.get("TELEGRAM_THREAD_ID")
+          if tg_token and tg_chat:
+              esc = html.escape
+              text = (
+                  f"<b>{emoji} {esc(app_name)} — CI/CD {esc(status)}</b>\n\n"
+                  f"🏷️ <b>App:</b> <code>{esc(app_name)}</code>\n"
+                  f"🌿 <b>Branch/Tag:</b> <code>{esc(ref_name)}</code>\n"
+                  f"🌍 <b>Environment:</b> <code>{esc(env_name)}</code>\n"
+                  f"👤 <b>Actor:</b> @{esc(actor)}\n"
+                  f"🧪 <b>CI Tests:</b> {esc(results['ci'])}\n"
+                  f"🤖 <b>Android Build:</b> {esc(results['android'])}\n"
+                  f"🍏 <b>iOS Build:</b> {esc(results['ios'])}\n"
+                  f"🏪 <b>Store Deploy:</b> GP={esc(results['gplay'])} | TF={esc(results['testflight'])}\n"
+                  f"📌 <b>Commit:</b> <code>{esc(short_sha)}</code> | <a href=\"{esc(run_url)}\">Pipeline #{esc(run_number)}</a>"
+              )
 
-            token = os.environ.get('TELEGRAM_BOT_TOKEN')
-            chat_id = os.environ.get('TELEGRAM_CHAT_ID')
-            thread_id = os.environ.get('TELEGRAM_THREAD_ID')
-            app_name = os.environ.get('APP_NAME') or 'MobileApp'
-            status = os.environ.get('STATUS') or 'UNKNOWN'
-            emoji = os.environ.get('EMOJI') or '📢'
-            ref_name = os.environ.get('REF_NAME') or 'unknown'
-            env = os.environ.get('ENVIRONMENT') or 'production'
-            actor = os.environ.get('ACTOR') or 'developer'
-            ci_res = os.environ.get('CI_RESULT') or 'N/A'
-            build_res = os.environ.get('BUILD_RESULT') or 'N/A'
-            ios_res = os.environ.get('IOS_RESULT') or 'N/A'
-            short_sha = os.environ.get('SHORT_SHA') or ''
-            run_url = os.environ.get('RUN_URL') or ''
-            repo_url = os.environ.get('REPO_URL') or ''
-            run_number = os.environ.get('RUN_NUMBER') or '1'
+              keyboard = []
+              links_row = []
+              if web_url:
+                  links_row.append({"text": "🌐 Link Web", "url": web_url})
+              if s3_url:
+                  links_row.append({"text": "📦 Link S3", "url": s3_url})
+              if links_row:
+                  keyboard.append(links_row)
 
-            text = (
-                f'<b>{emoji} {app_name} — CI/CD {status}</b>\n\n'
-                f'🏷️ <b>App:</b> <code>{app_name}</code>\n'
-                f'🌿 <b>Branch:</b> <code>{ref_name}</code>\n'
-                f'🌍 <b>Environment:</b> <code>{env}</code>\n'
-                f'👤 <b>Actor:</b> @{actor}\n'
-                f'🧪 <b>CI Tests:</b> {ci_res}\n'
-                f'🤖 <b>Android Build:</b> {build_res}\n'
-                f'🍏 <b>iOS Build:</b> {ios_res}\n'
-                f'📌 <b>Commit:</b> <code>{short_sha}</code> | <a href=\"{run_url}\">Pipeline #{run_number}</a>'
-            )
+              keyboard.append([
+                  {"text": "📋 View Logs", "url": run_url},
+                  {"text": "📦 Repository", "url": repo_url},
+              ])
 
-            web_url = os.environ.get('WEB_URL') or ''
-            s3_url = os.environ.get('S3_URL') or ''
+              tg_payload = {
+                  "chat_id": tg_chat,
+                  "text": text,
+                  "parse_mode": "HTML",
+                  "disable_web_page_preview": True,
+                  "reply_markup": {"inline_keyboard": keyboard},
+              }
+              if tg_thread:
+                  tg_payload["message_thread_id"] = int(tg_thread) if tg_thread.isdigit() else tg_thread
 
-            keyboard = []
-            links_row = []
-            if web_url:
-                links_row.append({'text': '🌐 Link Web', 'url': web_url})
-            if s3_url:
-                links_row.append({'text': '📦 Link S3', 'url': s3_url})
-            if links_row:
-                keyboard.append(links_row)
-
-            keyboard.append([
-                {'text': '📋 View Logs', 'url': run_url},
-                {'text': '📦 Repository', 'url': repo_url}
-            ])
-
-            payload = {
-                'chat_id': chat_id,
-                'text': text,
-                'parse_mode': 'HTML',
-                'disable_web_page_preview': True,
-                'reply_markup': {'inline_keyboard': keyboard}
-            }
-            if thread_id:
-                payload['message_thread_id'] = int(thread_id) if thread_id.isdigit() else thread_id
-
-            req = urllib.request.Request(
-                f'https://api.telegram.org/bot{token}/sendMessage',
-                data=json.dumps(payload).encode('utf-8'),
-                headers={'Content-Type': 'application/json'}
-            )
-            try:
-                with urllib.request.urlopen(req) as resp:
-                    print(f'✅ Telegram notification sent successfully (HTTP {resp.status})')
-            except Exception as e:
-                print(f'⚠️ Telegram send failed: {e}')
-            " || echo "⚠️ Telegram send failed (non-blocking)"
-          else
-            echo "ℹ️ TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID chưa được khai báo trong GitHub Secrets."
-          fi
-
-
+              post_json(f"https://api.telegram.org/bot{tg_token}/sendMessage", tg_payload, "Telegram")
+          else:
+              print("ℹ️ TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID chưa được khai báo.")
+          PYEOF

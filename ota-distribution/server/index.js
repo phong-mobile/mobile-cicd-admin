@@ -2,59 +2,207 @@ const express = require('express');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const { nanoid } = require('nanoid');
 const QRCode = require('qrcode');
 const plist = require('plist');
 const cors = require('cors');
 const dotenv = require('dotenv');
-const { S3Client, PutObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
+const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
 const { Upload } = require('@aws-sdk/lib-storage');
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
 
 // Load environment variables
 dotenv.config();
 
 const PORT = process.env.PORT || 3000;
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const OTA_API_KEY = (process.env.OTA_API_KEY || '').trim();
+const ALLOW_UNAUTHENTICATED = process.env.OTA_ALLOW_UNAUTHENTICATED === 'true';
+const REQUIRE_AUTH_FOR_READ = process.env.OTA_REQUIRE_AUTH_FOR_READ === 'true';
+
 let BASE_URL = process.env.BASE_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
 if (BASE_URL.includes('ota-distribution-v1.onrender.com')) {
   BASE_URL = process.env.RENDER_EXTERNAL_URL || 'https://mobile-cicd-admin.onrender.com';
 }
+BASE_URL = BASE_URL.replace(/\/+$/, '');
 
-console.log("==========================================================================");
-console.log("🚀 MOBILE OTA & MULTI-ENVIRONMENT DISTRIBUTION SERVER");
-console.log("==========================================================================");
-console.log("PORT:          ", PORT);
-console.log("BASE_URL:      ", BASE_URL);
-console.log("S3 Configured: ", {
-    bucket: !!process.env.AWS_S3_BUCKET,
-    accessKey: !!process.env.AWS_ACCESS_KEY_ID,
-    secretKey: !!process.env.AWS_SECRET_ACCESS_KEY,
-    region: process.env.AWS_REGION || "ap-southeast-2"
-});
-console.log("==========================================================================");
+const BUCKET_NAME = (process.env.AWS_S3_BUCKET || '').trim();
+const AWS_REGION = (process.env.AWS_REGION || 'ap-southeast-2').trim();
+const IS_S3_CONFIGURED = Boolean(
+  process.env.AWS_ACCESS_KEY_ID &&
+  process.env.AWS_SECRET_ACCESS_KEY &&
+  BUCKET_NAME
+);
+const S3_DB_KEY = process.env.OTA_S3_DB_KEY || 'ota/db.json';
+
+const s3Client = IS_S3_CONFIGURED
+  ? new S3Client({
+      region: AWS_REGION,
+      credentials: {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+      },
+    })
+  : null;
 
 const app = express();
+app.disable('x-powered-by');
 
-// AWS S3 Configuration
-const s3Client = new S3Client({
-  region: process.env.AWS_REGION || 'ap-southeast-2',
-  credentials: {
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-  },
-});
+// Paths
+const DB_PATH = process.env.OTA_DB_PATH || path.join(__dirname, 'db.json');
+const UPLOADS_PATH = process.env.OTA_UPLOADS_PATH || path.join(__dirname, 'uploads');
 
-const BUCKET_NAME = process.env.AWS_S3_BUCKET || 'amzn-s3-cryptovault';
+if (!fs.existsSync(UPLOADS_PATH)) {
+  fs.mkdirSync(UPLOADS_PATH, { recursive: true });
+}
 
-/**
- * Upload to S3 Helper
- */
+// ============================================================================
+// 🔐 AUTHENTICATION HELPERS (Timing-Safe API Key)
+// ============================================================================
+function sha256Buffer(value) {
+  return crypto.createHash('sha256').update(String(value)).digest();
+}
+
+function extractApiKey(req) {
+  const headerKey = req.get('x-api-key');
+  if (headerKey) return headerKey.trim();
+
+  const authHeader = req.get('authorization') || '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+function isValidApiKey(req) {
+  if (!OTA_API_KEY) {
+    return !IS_PRODUCTION || ALLOW_UNAUTHENTICATED;
+  }
+  const provided = extractApiKey(req);
+  if (!provided) return false;
+  return crypto.timingSafeEqual(sha256Buffer(provided), sha256Buffer(OTA_API_KEY));
+}
+
+function requireApiKey(req, res, next) {
+  if (!OTA_API_KEY && IS_PRODUCTION && !ALLOW_UNAUTHENTICATED) {
+    return res.status(503).json({
+      error: 'Server chưa cấu hình OTA_API_KEY trong môi trường production. Vui lòng thiết lập biến môi trường OTA_API_KEY.'
+    });
+  }
+  if (!isValidApiKey(req)) {
+    return res.status(401).json({
+      error: 'Unauthorized: Thiếu hoặc sai OTA API Key (header x-api-key hoặc Authorization: Bearer <key>).'
+    });
+  }
+  return next();
+}
+
+// ============================================================================
+// 💾 PERSISTENT DB WITH ATOMIC WRITES, MUTEX QUEUE & S3 SYNC
+// ============================================================================
+let dbCache = null;
+let dbWriteChain = Promise.resolve();
+
+function loadLocalDB() {
+  try {
+    if (fs.existsSync(DB_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
+      if (parsed && typeof parsed === 'object' && parsed.apps && typeof parsed.apps === 'object') {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.warn('⚠️ Failed to parse local db.json, initializing empty DB:', e.message);
+  }
+  return { apps: {} };
+}
+
+function writeLocalDBAtomic(data) {
+  const dir = path.dirname(DB_PATH);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const tmpPath = `${DB_PATH}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, DB_PATH);
+}
+
+async function syncDBFromS3() {
+  if (!IS_S3_CONFIGURED || !s3Client) {
+    dbCache = loadLocalDB();
+    return dbCache;
+  }
+  try {
+    const resp = await s3Client.send(
+      new GetObjectCommand({ Bucket: BUCKET_NAME, Key: S3_DB_KEY })
+    );
+    const bodyString = await resp.Body.transformToString('utf-8');
+    const parsed = JSON.parse(bodyString);
+    if (parsed && typeof parsed === 'object' && parsed.apps && typeof parsed.apps === 'object') {
+      dbCache = parsed;
+      writeLocalDBAtomic(dbCache);
+      console.log(`☁️ Loaded ${Object.keys(dbCache.apps).length} build(s) from S3 (${S3_DB_KEY})`);
+      return dbCache;
+    }
+  } catch (e) {
+    if (e.name !== 'NoSuchKey' && e.$metadata?.httpStatusCode !== 404) {
+      console.warn('⚠️ Could not load db.json from S3, falling back to local:', e.message);
+    }
+  }
+  dbCache = loadLocalDB();
+  return dbCache;
+}
+
+function getDB() {
+  if (!dbCache) {
+    dbCache = loadLocalDB();
+  }
+  return dbCache;
+}
+
+function mutateDB(mutator) {
+  const run = async () => {
+    const db = getDB();
+    const result = await mutator(db);
+    writeLocalDBAtomic(db);
+
+    if (IS_S3_CONFIGURED && s3Client) {
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: BUCKET_NAME,
+          Key: S3_DB_KEY,
+          Body: JSON.stringify(db, null, 2),
+          ContentType: 'application/json',
+          CacheControl: 'no-cache, no-store, must-revalidate',
+        })
+      );
+    }
+    return result;
+  };
+
+  dbWriteChain = dbWriteChain.then(run, run);
+  return dbWriteChain;
+}
+
+// ============================================================================
+// ☁️ S3 UPLOAD HELPER
+// ============================================================================
+function sanitizeFileName(rawName) {
+  const base = path.basename(String(rawName || 'build.bin'));
+  return base.replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+function isValidBuildId(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+}
+
 async function uploadToS3(file) {
-  const fileKey = `ota/${Date.now()}-${file.originalname}`;
+  const safeName = sanitizeFileName(file.originalname);
+  const fileKey = `ota/${Date.now()}-${nanoid(6)}-${safeName}`;
   const fileStream = fs.createReadStream(file.path);
-  
+
   let contentType = 'application/octet-stream';
-  const ext = path.extname(file.originalname).toLowerCase();
+  const ext = path.extname(safeName).toLowerCase();
   if (ext === '.apk') contentType = 'application/vnd.android.package-archive';
   else if (ext === '.ipa') contentType = 'application/octet-stream';
   else if (ext === '.aab') contentType = 'application/octet-stream';
@@ -71,51 +219,31 @@ async function uploadToS3(file) {
   });
 
   await upload.done();
-  // Xóa file tạm sau khi upload lên S3 thành công
   try {
     fs.unlinkSync(file.path);
   } catch (e) {
-    console.warn("⚠️ Warning deleting temp file:", e.message);
+    console.warn('⚠️ Warning deleting temp file:', e.message);
   }
-  
-  return `https://${BUCKET_NAME}.s3.${process.env.AWS_REGION || 'ap-southeast-2'}.amazonaws.com/${fileKey}`;
+
+  return `https://${BUCKET_NAME}.s3.${AWS_REGION}.amazonaws.com/${fileKey}`;
 }
 
-// Middleware
+// ============================================================================
+// MIDDLEWARE
+// ============================================================================
 app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+app.use('/uploads', express.static(UPLOADS_PATH));
 app.use(express.static(path.join(__dirname, '../web/public')));
-
-// Simple persistent DB
-const DB_PATH = path.join(__dirname, 'db.json');
-const UPLOADS_PATH = path.join(__dirname, 'uploads');
-
-if (!fs.existsSync(DB_PATH)) {
-  fs.writeFileSync(DB_PATH, JSON.stringify({ apps: {} }, null, 2));
-}
-
-if (!fs.existsSync(UPLOADS_PATH)) {
-  fs.mkdirSync(UPLOADS_PATH, { recursive: true });
-}
-
-function getDB() {
-  try {
-    return JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
-  } catch (e) {
-    return { apps: {} };
-  }
-}
-
-function updateDB(data) {
-  fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2), 'utf-8');
-}
 
 // Multer Configuration - Hỗ trợ .ipa, .apk, .aab, .zip
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, UPLOADS_PATH),
-  filename: (req, file, cb) => cb(null, `${nanoid()}${path.extname(file.originalname)}`)
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, `${nanoid()}${ext}`);
+  },
 });
 
 const upload = multer({
@@ -124,82 +252,93 @@ const upload = multer({
     const allowedExts = ['.ipa', '.apk', '.aab', '.zip'];
     const ext = path.extname(file.originalname).toLowerCase();
     if (!allowedExts.includes(ext)) {
-      return cb(new Error(`Chỉ chấp nhận các file cài đặt mobile (${allowedExts.join(', ')}). Nhận được: ${ext}`));
+      const err = new Error(`Chỉ chấp nhận các file cài đặt mobile (${allowedExts.join(', ')}). Nhận được: ${ext || '(không có phần mở rộng)'}`);
+      err.statusCode = 400;
+      return cb(err);
     }
     cb(null, true);
   },
-  limits: { fileSize: 1024 * 1024 * 1024 } // 1GB limit
+  limits: { fileSize: 1024 * 1024 * 1024 }, // 1GB limit
 });
 
-/**
- * Chuẩn hóa biến Environment (DEV / BETA / PROD)
- */
 function normalizeEnvironment(rawEnv) {
   if (!rawEnv) return 'dev';
   const val = String(rawEnv).trim().toLowerCase();
   if (val.startsWith('pro')) return 'prod';
   if (val === 'beta' || val === 'staging') return 'beta';
   if (val === 'dev' || val === 'development' || val === 'debug') return 'dev';
-  return val;
+  return val.slice(0, 32);
 }
 
-/**
- * Chuẩn hóa Flavor (dev / beta / pro)
- */
 function normalizeFlavor(rawFlavor, env) {
   if (rawFlavor) {
     const val = String(rawFlavor).trim().toLowerCase();
     if (val.startsWith('pro')) return 'pro';
-    if (val === 'beta') return 'beta';
-    if (val === 'dev') return 'dev';
-    return val;
+    if (val === 'beta' || val === 'staging') return 'beta';
+    if (val === 'dev' || val === 'development') return 'dev';
+    return val.slice(0, 32);
   }
   if (env === 'prod') return 'pro';
   if (env === 'beta') return 'beta';
   return 'dev';
 }
 
+// ============================================================================
+// ROUTES
+// ============================================================================
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    s3Enabled: IS_S3_CONFIGURED,
+    authEnabled: Boolean(OTA_API_KEY),
+    authEnforced: Boolean(OTA_API_KEY || (IS_PRODUCTION && !ALLOW_UNAUTHENTICATED)),
+  });
+});
+
+app.get('/api/ota/auth-status', (req, res) => {
+  res.json({
+    authRequired: Boolean(OTA_API_KEY || (IS_PRODUCTION && !ALLOW_UNAUTHENTICATED)),
+    readAuthRequired: REQUIRE_AUTH_FOR_READ,
+    authenticated: isValidApiKey(req),
+  });
+});
+
 /**
- * Upload API
+ * Upload API (Protected by OTA_API_KEY)
  * POST /api/ota/upload
- * Hỗ trợ upload từ Web UI, Curl, Fastlane hoặc Makefile
  */
-app.post('/api/ota/upload', upload.any(), async (req, res) => {
+app.post('/api/ota/upload', requireApiKey, upload.any(), async (req, res) => {
+  const file = req.files && req.files.length > 0 ? req.files[0] : null;
   try {
-    const file = req.files && req.files.length > 0 ? req.files[0] : null;
     if (!file) {
       return res.status(400).json({ error: 'Vui lòng chọn file build (.ipa, .apk, .aab) để upload' });
     }
 
     const ext = path.extname(file.originalname).toLowerCase();
     const isIos = ext === '.ipa';
-    const isAndroid = ext === '.apk' || ext === '.aab';
-    const platform = req.body.platform || (isIos ? 'ios' : 'android');
+    const rawPlatform = String(req.body.platform || (isIos ? 'ios' : 'android')).trim().toLowerCase();
+    const platform = rawPlatform === 'ios' ? 'ios' : 'android';
     const fileType = ext.replace('.', '');
 
-    // Metadata extraction
     const rawEnv = req.body.environment || req.body.env || req.body.BUILD_ENV || 'dev';
     const environment = normalizeEnvironment(rawEnv);
     const flavor = normalizeFlavor(req.body.flavor, environment);
 
-    const appName = req.body.appName || req.body.app_name || (isIos ? 'iOS App' : 'Android App');
-    const version = req.body.version || '1.0.0';
-    const buildNumber = req.body.buildNumber || req.body.build_number || req.body.BUILD_NUMBER || '1';
-    const bundleId = req.body.bundleId || req.body.bundle_id || req.body.package_name || 'com.app';
-    
-    // Ghi chú bản vá: hỗ trợ flag -m="Gửi bản dev cho @TE_HauTV"
-    const message = req.body.message || req.body.m || req.body.MESSAGE || 'Bản build nội bộ mới';
-    const author = req.body.author || req.body.AUTHOR || '';
-    const branch = req.body.branch || req.body.refName || req.body.REF_NAME || 'main';
+    const appName = String(req.body.appName || req.body.app_name || (isIos ? 'iOS App' : 'Android App')).trim().slice(0, 120);
+    const version = String(req.body.version || '1.0.0').trim().slice(0, 64);
+    const buildNumber = String(req.body.buildNumber || req.body.build_number || req.body.BUILD_NUMBER || '1').trim().slice(0, 32);
+    const bundleId = String(req.body.bundleId || req.body.bundle_id || req.body.package_name || 'com.app').trim().slice(0, 150);
+
+    const message = String(req.body.message || req.body.m || req.body.MESSAGE || 'Bản build nội bộ mới').trim().slice(0, 500);
+    const author = String(req.body.author || req.body.AUTHOR || '').trim().slice(0, 80);
+    const branch = String(req.body.branch || req.body.refName || req.body.REF_NAME || 'main').trim().slice(0, 120);
 
     const id = nanoid(10);
     let fileUrl;
 
-    if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_S3_BUCKET) {
-      // Upload trực tiếp lên S3
+    if (IS_S3_CONFIGURED) {
       fileUrl = await uploadToS3(file);
     } else {
-      // Lưu local server
       fileUrl = `${BASE_URL}/uploads/${file.filename}`;
     }
 
@@ -211,14 +350,10 @@ app.post('/api/ota/upload', upload.any(), async (req, res) => {
       installUrl = `itms-services://?action=download-manifest&url=${encodeURIComponent(plistUrl)}`;
     }
 
-    // Tạo QR Code
-    // Đối với iOS: quét là mở link itms-services để Safari tự động cài
-    // Đối với Android: quét là mở trang install hoặc link download trực tiếp
     const webInstallUrl = `${BASE_URL}/ota/${id}`;
     const qrTargetUrl = isIos ? installUrl : webInstallUrl;
     const qrCode = await QRCode.toDataURL(qrTargetUrl);
 
-    // Tính kích thước file
     const sizeBytes = file.size || 0;
     const sizeMb = (sizeBytes / (1024 * 1024)).toFixed(2) + ' MB';
 
@@ -230,11 +365,11 @@ app.post('/api/ota/upload', upload.any(), async (req, res) => {
       bundleId,
       platform,
       fileType,
-      environment, // 'dev' | 'beta' | 'prod'
-      flavor,      // 'dev' | 'beta' | 'pro'
-      message,     // ví dụ: "Gửi bản dev cho @TE_HauTV"
-      author,      // ví dụ: "@TE_HauTV"
-      branch,      // ví dụ: "develop"
+      environment,
+      flavor,
+      message,
+      author,
+      branch,
       fileUrl,
       plistUrl,
       installUrl,
@@ -242,22 +377,27 @@ app.post('/api/ota/upload', upload.any(), async (req, res) => {
       qrCode,
       sizeBytes,
       sizeMb,
-      createdAt: new Date().toISOString()
+      createdAt: new Date().toISOString(),
     };
 
-    const db = getDB();
-    db.apps[id] = appData;
-    updateDB(db);
+    await mutateDB((db) => {
+      db.apps[id] = appData;
+    });
 
     console.log(`✅ [OTA UPLOAD] ${appName} v${version} (${environment.toUpperCase()} / ${platform.toUpperCase()}) - ${message}`);
 
     res.json({
       success: true,
-      data: appData
+      data: appData,
     });
   } catch (err) {
-    console.error("❌ [OTA UPLOAD ERROR]:", err);
-    res.status(500).json({ error: err.message });
+    if (file && file.path && fs.existsSync(file.path)) {
+      try {
+        fs.unlinkSync(file.path);
+      } catch (_) {}
+    }
+    console.error('❌ [OTA UPLOAD ERROR]:', err);
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -267,6 +407,9 @@ app.post('/api/ota/upload', upload.any(), async (req, res) => {
  */
 app.get('/api/ota/plist/:id.plist', (req, res) => {
   const { id } = req.params;
+  if (!isValidBuildId(id)) {
+    return res.status(400).send('Invalid build ID');
+  }
   const db = getDB();
   const appData = db.apps[id];
 
@@ -280,17 +423,17 @@ app.get('/api/ota/plist/:id.plist', (req, res) => {
         assets: [
           {
             kind: 'software-package',
-            url: appData.fileUrl || appData.ipaUrl
-          }
+            url: appData.fileUrl || appData.ipaUrl,
+          },
         ],
         metadata: {
           'bundle-identifier': appData.bundleId,
           'bundle-version': appData.version,
           kind: 'software',
-          title: appData.appName
-        }
-      }
-    ]
+          title: appData.appName,
+        },
+      },
+    ],
   };
 
   const xml = plist.build(manifest);
@@ -299,25 +442,30 @@ app.get('/api/ota/plist/:id.plist', (req, res) => {
 });
 
 /**
- * Get All Apps List (Hỗ trợ lọc theo environment & platform)
+ * Get All Apps List
  * GET /api/ota/list?env=dev&platform=ios
  */
-app.get('/api/ota/list', (req, res) => {
+app.get('/api/ota/list', (req, res, next) => {
+  if (REQUIRE_AUTH_FOR_READ) {
+    return requireApiKey(req, res, next);
+  }
+  return next();
+}, (req, res) => {
   const db = getDB();
-  let apps = Object.values(db.apps || {}).sort((a, b) => 
-    new Date(b.createdAt) - new Date(a.createdAt)
+  let apps = Object.values(db.apps || {}).sort(
+    (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
   );
 
   const { env, platform, flavor } = req.query;
   if (env && env !== 'all') {
     const norm = normalizeEnvironment(env);
-    apps = apps.filter(a => a.environment === norm);
+    apps = apps.filter((a) => a.environment === norm);
   }
   if (platform && platform !== 'all') {
-    apps = apps.filter(a => a.platform === platform.toLowerCase());
+    apps = apps.filter((a) => a.platform === String(platform).toLowerCase());
   }
   if (flavor && flavor !== 'all') {
-    apps = apps.filter(a => a.flavor === flavor.toLowerCase());
+    apps = apps.filter((a) => a.flavor === String(flavor).toLowerCase());
   }
 
   res.json(apps);
@@ -329,6 +477,9 @@ app.get('/api/ota/list', (req, res) => {
  */
 app.get('/api/ota/details/:id', (req, res) => {
   const { id } = req.params;
+  if (!isValidBuildId(id)) {
+    return res.status(400).json({ error: 'ID bản build không hợp lệ' });
+  }
   const db = getDB();
   const appData = db.apps[id];
 
@@ -340,12 +491,15 @@ app.get('/api/ota/details/:id', (req, res) => {
 });
 
 /**
- * Delete App
+ * Delete App (Protected by OTA_API_KEY)
  * DELETE /api/ota/delete/:id
  */
-app.delete('/api/ota/delete/:id', async (req, res) => {
+app.delete('/api/ota/delete/:id', requireApiKey, async (req, res) => {
   try {
     const { id } = req.params;
+    if (!isValidBuildId(id)) {
+      return res.status(400).json({ error: 'ID bản build không hợp lệ' });
+    }
     const db = getDB();
     const appData = db.apps[id];
 
@@ -355,19 +509,17 @@ app.delete('/api/ota/delete/:id', async (req, res) => {
 
     const targetUrl = appData.fileUrl || appData.ipaUrl || '';
 
-    // 1. Delete from S3 if applicable
-    if (targetUrl.includes('amazonaws.com')) {
+    if (targetUrl.includes('amazonaws.com') && IS_S3_CONFIGURED && s3Client) {
       const urlParts = targetUrl.split('.com/');
       const key = urlParts[1];
       if (key) {
         const command = new DeleteObjectCommand({
           Bucket: BUCKET_NAME,
-          Key: key,
+          Key: decodeURIComponent(key),
         });
-        await s3Client.send(command).catch(e => console.warn("S3 delete warn:", e.message));
+        await s3Client.send(command).catch((e) => console.warn('S3 delete warn:', e.message));
       }
     } else if (targetUrl.includes('/uploads/')) {
-      // 2. Delete from local storage if applicable
       const fileName = path.basename(targetUrl);
       const filePath = path.join(UPLOADS_PATH, fileName);
       if (fs.existsSync(filePath)) {
@@ -375,9 +527,9 @@ app.delete('/api/ota/delete/:id', async (req, res) => {
       }
     }
 
-    // 3. Remove from DB
-    delete db.apps[id];
-    updateDB(db);
+    await mutateDB((currentDb) => {
+      delete currentDb.apps[id];
+    });
 
     console.log(`🗑️ [OTA DELETE] Đã xóa build: ${id} (${appData.appName})`);
     res.json({ success: true });
@@ -386,23 +538,61 @@ app.delete('/api/ota/delete/:id', async (req, res) => {
   }
 });
 
-/**
- * Serve Dashboard (Upload & Distribution Portal)
- * GET /
- */
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, '../web/public/index.html'));
 });
 
-/**
- * Serve Mobile Install Landing Page
- * GET /ota/:id
- */
 app.get('/ota/:id', (req, res) => {
   res.sendFile(path.join(__dirname, '../web/public/install.html'));
 });
 
-app.listen(PORT, () => {
-  console.log(`✨ Server OTA đang hoạt động tại: ${BASE_URL}`);
-  console.log(`👉 Truy cập Dashboard: ${BASE_URL}`);
+// Express error handler (Multer & validation errors)
+app.use((err, req, res, next) => {
+  if (err instanceof multer.MulterError) {
+    const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+    return res.status(status).json({ error: `Lỗi upload file: ${err.message}` });
+  }
+  if (err) {
+    return res.status(err.statusCode || 400).json({ error: err.message });
+  }
+  return next();
 });
+
+async function startServer() {
+  await syncDBFromS3();
+
+  console.log('==========================================================================');
+  console.log('🚀 MOBILE OTA & MULTI-ENVIRONMENT DISTRIBUTION SERVER');
+  console.log('==========================================================================');
+  console.log('PORT:          ', PORT);
+  console.log('BASE_URL:      ', BASE_URL);
+  console.log('AUTH Enabled:  ', Boolean(OTA_API_KEY));
+  if (!OTA_API_KEY) {
+    console.warn(
+      IS_PRODUCTION && !ALLOW_UNAUTHENTICATED
+        ? '🔒 WARNING: OTA_API_KEY chưa được cấu hình! Các API upload/delete sẽ bị chặn (503) trong môi trường production.'
+        : '⚠️ WARNING: OTA_API_KEY chưa được cấu hình (đang chạy chế độ development không xác thực).'
+    );
+  }
+  console.log('S3 Configured: ', {
+    enabled: IS_S3_CONFIGURED,
+    bucket: BUCKET_NAME || '(not set)',
+    region: AWS_REGION,
+    dbSyncKey: IS_S3_CONFIGURED ? S3_DB_KEY : '(local db.json only)',
+  });
+  console.log('==========================================================================');
+
+  return app.listen(PORT, () => {
+    console.log(`✨ Server OTA đang hoạt động tại: ${BASE_URL}`);
+    console.log(`👉 Truy cập Dashboard: ${BASE_URL}`);
+  });
+}
+
+if (require.main === module) {
+  startServer().catch((err) => {
+    console.error('❌ Failed to start OTA server:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = { app, startServer, syncDBFromS3 };

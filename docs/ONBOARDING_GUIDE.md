@@ -150,12 +150,13 @@ Hệ thống sẽ tự động:
    Tạo file `.env` tại thư mục gốc dự án (file này đã được `.gitignore` bảo vệ):
    ```env
    # Telegram Configuration
-   TELEGRAM_BOT_TOKEN="8986495497:AAFc7LGv1cI51u-FjRAlO-ntYXUEMrZ1DAc"
-   TELEGRAM_CHAT_ID="-5477336915"
+   TELEGRAM_BOT_TOKEN="123456789:ABCdefGHIjklMNOpqrSTUvwxYZ0123456789"
+   TELEGRAM_CHAT_ID="-1001234567890"
    # TELEGRAM_THREAD_ID="" # Điền nếu là forum topic
 
    # OTA Distribution Server
    OTA_SERVER_URL="https://mobile-cicd-admin.onrender.com"
+   OTA_API_KEY="your-strong-random-api-key"
 
    # AWS S3 Storage (Tự động tải lên S3 khi chạy upload cục bộ)
    AWS_ACCESS_KEY_ID="AKIAIOSFODNN7EXAMPLE"
@@ -223,8 +224,9 @@ Dưới đây là bảng đặc tả chi tiết 100% toàn bộ các Secrets h�
 | STT | Tên Secret | Mô Tả & Cách Lấy | Giá Trị Mẫu | Lệnh Gán Nhanh CLI |
 | :---: | :--- | :--- | :--- | :--- |
 | 1 | `OTA_SERVER_URL` | Địa chỉ máy chủ OTA Web Portal. | `https://mobile-cicd-admin.onrender.com` | `gh secret set OTA_SERVER_URL -b "https://mobile-cicd-admin.onrender.com"` |
-| 2 | `TELEGRAM_BOT_TOKEN` | Token Bot Telegram cấp quyền đăng bài. Lấy từ `@BotFather` qua lệnh `/newbot`. | `8986495497:AAFc7LGv1cI51u-FjRAlO-ntYXUEMrZ1DAc` | `gh secret set TELEGRAM_BOT_TOKEN -b "8986495497:AAFc7LGv1cI51u-FjRAlO-ntYXUEMrZ1DAc"` |
-| 3 | `TELEGRAM_CHAT_ID` | ID nhóm hoặc kênh nhận thông báo build. Thêm bot `@RawDataBot` vào nhóm để xem `chat.id`. | `-5477336915` | `gh secret set TELEGRAM_CHAT_ID -b "-5477336915"` |
+| 1b | `OTA_API_KEY` | Khoá API bảo mật bắt buộc cho quyền upload/delete trên OTA Server. | `your-strong-random-api-key` | `gh secret set OTA_API_KEY -b "your-strong-random-api-key"` |
+| 2 | `TELEGRAM_BOT_TOKEN` | Token Bot Telegram cấp quyền đăng bài. Lấy từ `@BotFather` qua lệnh `/newbot`. | `123456789:ABCdefGHIjklMNOpqrSTUvwxYZ0123456789` | `gh secret set TELEGRAM_BOT_TOKEN -b "123456789:ABCdefGHIjklMNOpqrSTUvwxYZ0123456789"` |
+| 3 | `TELEGRAM_CHAT_ID` | ID nhóm hoặc kênh nhận thông báo build. Thêm bot `@RawDataBot` vào nhóm để xem `chat.id`. | `-1001234567890` | `gh secret set TELEGRAM_CHAT_ID -b "-1001234567890"` |
 | 4 | `TELEGRAM_THREAD_ID` | ID Topic/Chủ đề (nếu nhóm bật Topics/Forums). Chuột phải vào topic ➔ Copy link ➔ lấy số cuối. | `1234` | `gh secret set TELEGRAM_THREAD_ID -b "1234"` |
 
 ### Nhóm 2: Lưu Trữ Đám Mây AWS S3

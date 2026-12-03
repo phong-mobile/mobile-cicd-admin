@@ -6,7 +6,7 @@ const defaultFlagsConfig = require('./config/featureFlags.json');
  */
 class FeatureFlagManager {
   constructor() {
-    this.flags = { ...defaultFlagsConfig.flags };
+    this.flags = JSON.parse(JSON.stringify(defaultFlagsConfig.flags));
     this.remoteOverrides = {};
     this.isRemoteSyncEnabled = false;
   }

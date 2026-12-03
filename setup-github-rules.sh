@@ -87,7 +87,8 @@ if [ "$ACCOUNT_TYPE" = "Organization" ]; then
     echo -e "${RED}║  ⛔ ACCESS DENIED - BỊ TỪ CHỐI TRUY CẬP!                    ║${NC}"
     echo -e "${RED}╠══════════════════════════════════════════════════════════════╣${NC}"
     echo -e "${RED}║ User '${CURRENT_USER}' không phải ADMIN / OWNER của Org '${OWNER_NAME}'.║${NC}"
-    echo -e "${RED}║ Vai trò hiện tại của bạn: [${USER_ROLE^^}]                            ║${NC}"
+    USER_ROLE_UPPER=$(echo "$USER_ROLE" | tr '[:lower:]' '[:upper:]')
+    echo -e "${RED}║ Vai trò hiện tại của bạn: [${USER_ROLE_UPPER}]                            ║${NC}"
     echo -e "${RED}╚══════════════════════════════════════════════════════════════╝${NC}"
     echo ""
     exit 1

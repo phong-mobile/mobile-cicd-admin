@@ -77,12 +77,14 @@ if not os.path.exists(os.path.join(PROJECT_ROOT, entry_file)):
     elif os.path.exists(os.path.join(PROJECT_ROOT, "App.tsx")):
         entry_file = "App.tsx"
 
-js_bundle_file = os.path.join(BUNDLE_OUTPUT_DIR, "index.android.bundle")
+target_platform = PLATFORM.lower() if PLATFORM.lower() in ("android", "ios") else "android"
+bundle_filename = "main.jsbundle" if target_platform == "ios" else "index.android.bundle"
+js_bundle_file = os.path.join(BUNDLE_OUTPUT_DIR, bundle_filename)
 assets_dir = os.path.join(BUNDLE_OUTPUT_DIR, "res")
 
 bundle_cmd = [
     "npx", "react-native", "bundle",
-    "--platform", "android",
+    "--platform", target_platform,
     "--dev", "false",
     "--entry-file", entry_file,
     "--bundle-output", js_bundle_file,
@@ -97,7 +99,7 @@ except Exception as e:
     print(f"⚠️ react-native bundle warning, trying fallback npx expo export:embed...")
     fallback_cmd = [
         "npx", "expo", "export:embed",
-        "--platform", "android",
+        "--platform", target_platform,
         "--dev", "false",
         "--entry-file", entry_file,
         "--bundle-output", js_bundle_file,

@@ -97,6 +97,15 @@ describe('🚩 Enterprise Feature Flag Manager Test Suite', () => {
     expect(allFlags).toHaveProperty('ENABLE_CRYPTO_STAKING');
   });
 
+  test('Should isolate Kill-Switch mutations across separate FeatureFlagManager instances', () => {
+    const managerA = new FeatureFlagManager();
+    const managerB = new FeatureFlagManager();
+
+    managerA.activateKillSwitch('ENABLE_BIOMETRIC_AUTH');
+    expect(managerA.isFeatureEnabled('ENABLE_BIOMETRIC_AUTH')).toBe(false);
+    expect(managerB.isFeatureEnabled('ENABLE_BIOMETRIC_AUTH')).toBe(true);
+  });
+
   test('Should test exported global helper functions', () => {
     expect(typeof isFeatureEnabled('ENABLE_BIOMETRIC_AUTH')).toBe('boolean');
     expect(activateKillSwitch('ENABLE_BIOMETRIC_AUTH')).toBe(true);

@@ -108,6 +108,7 @@ CURL_ARGS=(
   --form-string "branch=${BRANCH}"
 )
 
+[ -n "${OTA_API_KEY:-}" ] && CURL_ARGS+=(-H "x-api-key: ${OTA_API_KEY}")
 [ -n "$APP_NAME" ] && CURL_ARGS+=(--form-string "appName=${APP_NAME}")
 [ -n "$VERSION" ] && CURL_ARGS+=(--form-string "version=${VERSION}")
 [ -n "$BUILD_NUM" ] && CURL_ARGS+=(--form-string "buildNumber=${BUILD_NUM}")

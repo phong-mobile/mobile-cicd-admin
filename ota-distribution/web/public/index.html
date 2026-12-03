@@ -652,7 +652,10 @@
                     </div>
                 </div>
             </a>
-            <div class="header-actions">
+            <div class="header-actions" style="display: flex; gap: 10px; align-items: center;">
+                <button class="btn-icon-action" id="apiKeyBtn" title="Cấu hình OTA API Key" onclick="configureApiKey()" style="padding: 10px 14px; font-size: 0.85rem;">
+                    🔑 API Key
+                </button>
                 <button class="btn-upload" onclick="openUploadModal()">
                     <span>+</span> Đẩy bản build mới
                 </button>
@@ -804,13 +807,92 @@
     <script>
         let allApps = [];
         let activeEnv = 'all';
+        const API_KEY_STORAGE = 'ota_admin_api_key';
+
+        function getStoredApiKey() {
+            return sessionStorage.getItem(API_KEY_STORAGE) || '';
+        }
+
+        function getAuthHeaders() {
+            const key = getStoredApiKey();
+            return key ? { 'x-api-key': key } : {};
+        }
+
+        function configureApiKey(promptMsg) {
+            const current = getStoredApiKey();
+            const input = window.prompt(
+                promptMsg || 'Nhập OTA_API_KEY để upload/xóa bản build (để trống để xóa key đã lưu):',
+                current
+            );
+            if (input === null) return false;
+            const trimmed = input.trim();
+            if (trimmed) {
+                sessionStorage.setItem(API_KEY_STORAGE, trimmed);
+                showToast('🔐 Đã lưu OTA API Key cho phiên làm việc này');
+            } else {
+                sessionStorage.removeItem(API_KEY_STORAGE);
+                showToast('🔓 Đã xóa OTA API Key');
+            }
+            updateApiKeyButtonState();
+            return Boolean(trimmed);
+        }
+
+        function updateApiKeyButtonState() {
+            const btn = document.getElementById('apiKeyBtn');
+            if (!btn) return;
+            const hasKey = Boolean(getStoredApiKey());
+            btn.textContent = hasKey ? '🔐 Đã nhập Key' : '🔑 API Key';
+            btn.style.borderColor = hasKey ? 'var(--prod-color)' : '';
+        }
+
+        function safeUrl(rawUrl) {
+            if (!rawUrl || typeof rawUrl !== 'string') return '#';
+            const trimmed = rawUrl.trim();
+            if (
+                trimmed.startsWith('https://') ||
+                trimmed.startsWith('http://') ||
+                trimmed.startsWith('itms-services://') ||
+                trimmed.startsWith('/')
+            ) {
+                return trimmed;
+            }
+            return '#';
+        }
 
         // Load Apps on start
-        document.addEventListener('DOMContentLoaded', fetchApps);
+        document.addEventListener('DOMContentLoaded', () => {
+            updateApiKeyButtonState();
+            const grid = document.getElementById('buildsGrid');
+            grid.addEventListener('click', (event) => {
+                const actionBtn = event.target.closest('[data-action]');
+                if (!actionBtn) return;
+                const action = actionBtn.dataset.action;
+                const appId = actionBtn.dataset.id;
+                if (action === 'delete' && appId) {
+                    deleteBuild(appId);
+                } else if (action === 'qr' && appId) {
+                    showQrModal(appId);
+                } else if (action === 'copy' && appId) {
+                    const app = allApps.find(a => a.id === appId);
+                    if (app) {
+                        const isIos = app.platform === 'ios';
+                        copyLink(isIos ? app.installUrl : (app.webInstallUrl || app.fileUrl));
+                    }
+                }
+            });
+            fetchApps();
+        });
 
         async function fetchApps() {
             try {
-                const res = await fetch('/api/ota/list');
+                const res = await fetch('/api/ota/list', { headers: getAuthHeaders() });
+                if (res.status === 401) {
+                    if (configureApiKey('Server yêu cầu OTA_API_KEY để xem danh sách build:')) {
+                        return fetchApps();
+                    }
+                    return;
+                }
+                if (!res.ok) throw new Error('HTTP ' + res.status);
                 allApps = await res.json();
                 renderBuilds();
             } catch (err) {
@@ -874,25 +956,27 @@
                 const isIos = app.platform === 'ios';
                 const platformIcon = isIos ? '' : '🤖';
                 const platformClass = isIos ? 'ios' : 'android';
-                const platformText = isIos ? 'iOS (.ipa)' : `Android (.${app.fileType || 'apk'})`;
+                const safeFileType = escapeHtml(app.fileType || 'apk');
+                const platformText = isIos ? 'iOS (.ipa)' : `Android (.${safeFileType})`;
 
                 const env = app.environment || 'dev';
                 const envBadgeClass = env === 'prod' ? 'badge-prod' : (env === 'beta' ? 'badge-beta' : 'badge-dev');
                 const envLabel = env === 'prod' ? '👑 PROD' : (env === 'beta' ? '🧪 BETA' : '🛠️ DEV');
 
-                const flavorText = app.flavor ? `flavor=${app.flavor}` : `flavor=${env}`;
+                const flavorText = `flavor=${escapeHtml(app.flavor || env)}`;
                 const branchText = app.branch ? `🌿 ${app.branch}` : '';
-                const authorText = app.author ? `<span class="author-tag">👤 ${app.author}:</span>` : '';
+                const authorText = app.author ? `<span class="author-tag">👤 ${escapeHtml(app.author)}:</span>` : '';
                 const messageText = app.message || 'Bản build nội bộ mới';
 
                 const uploadDate = app.createdAt ? formatTimeAgo(new Date(app.createdAt)) : '--';
-                const sizeText = app.sizeMb || (app.sizeBytes ? (app.sizeBytes / (1024*1024)).toFixed(2) + ' MB' : '');
+                const sizeText = escapeHtml(app.sizeMb || (app.sizeBytes ? (app.sizeBytes / (1024*1024)).toFixed(2) + ' MB' : ''));
 
-                const installBtnText = isIos ? '📲 Cài đặt (iOS Safari)' : `📥 Tải ${app.fileType ? app.fileType.toUpperCase() : 'APK'}`;
-                const installBtnUrl = isIos ? app.installUrl : (app.fileUrl || app.webInstallUrl);
+                const installBtnText = isIos ? '📲 Cài đặt (iOS Safari)' : `📥 Tải ${escapeHtml((app.fileType || 'APK').toUpperCase())}`;
+                const installBtnUrl = escapeHtml(safeUrl(isIos ? app.installUrl : (app.fileUrl || app.webInstallUrl)));
+                const safeId = escapeHtml(app.id);
 
                 return `
-                    <div class="build-card" id="card-${app.id}">
+                    <div class="build-card" id="card-${safeId}">
                         <div class="card-header">
                             <div class="card-title-group">
                                 <div class="platform-icon ${platformClass}">${platformIcon}</div>
@@ -901,7 +985,7 @@
                                     <div class="card-app-version">v${escapeHtml(app.version)} (Build #${escapeHtml(app.buildNumber || '1')})</div>
                                 </div>
                             </div>
-                            <button class="btn-icon-action" title="Xóa build này" onclick="deleteBuild('${app.id}')">
+                            <button class="btn-icon-action" title="Xóa build này" data-action="delete" data-id="${safeId}">
                                 🗑️
                             </button>
                         </div>
@@ -918,18 +1002,18 @@
                         </div>
 
                         <div class="meta-row">
-                            <span>🕒 ${uploadDate}</span>
+                            <span>🕒 ${escapeHtml(uploadDate)}</span>
                             <span>📦 ${sizeText}</span>
                         </div>
 
                         <div class="card-actions">
-                            <a href="${installBtnUrl}" class="btn-install" target="_blank">
+                            <a href="${installBtnUrl}" class="btn-install" target="_blank" rel="noopener noreferrer">
                                 ${installBtnText}
                             </a>
-                            <button class="btn-icon-action" title="Quét mã QR" onclick="showQrModal('${app.id}')">
+                            <button class="btn-icon-action" title="Quét mã QR" data-action="qr" data-id="${safeId}">
                                 📷
                             </button>
-                            <button class="btn-icon-action" title="Sao chép link cài đặt" onclick="copyLink('${isIos ? app.installUrl : (app.webInstallUrl || app.fileUrl)}')">
+                            <button class="btn-icon-action" title="Sao chép link cài đặt" data-action="copy" data-id="${safeId}">
                                 🔗
                             </button>
                         </div>
@@ -966,9 +1050,17 @@
             try {
                 const res = await fetch('/api/ota/upload', {
                     method: 'POST',
+                    headers: getAuthHeaders(),
                     body: formData
                 });
                 const result = await res.json();
+                if (res.status === 401) {
+                    showToast("🔐 Cần OTA API Key hợp lệ để upload");
+                    if (configureApiKey('Nhập OTA_API_KEY để tiếp tục upload:')) {
+                        return handleUpload(e);
+                    }
+                    return;
+                }
                 if (result.success) {
                     showToast("🎉 Upload bản build thành công!");
                     closeUploadModal();
@@ -989,8 +1081,18 @@
         async function deleteBuild(id) {
             if (!confirm("Bạn có chắc chắn muốn xóa bản build này không?")) return;
             try {
-                const res = await fetch(`/api/ota/delete/${id}`, { method: 'DELETE' });
+                const res = await fetch(`/api/ota/delete/${encodeURIComponent(id)}`, {
+                    method: 'DELETE',
+                    headers: getAuthHeaders()
+                });
                 const result = await res.json();
+                if (res.status === 401) {
+                    showToast("🔐 Cần OTA API Key hợp lệ để xóa bản build");
+                    if (configureApiKey('Nhập OTA_API_KEY để xóa bản build:')) {
+                        return deleteBuild(id);
+                    }
+                    return;
+                }
                 if (result.success) {
                     showToast("Đã xóa bản build");
                     fetchApps();
@@ -1023,7 +1125,7 @@
                 ? "Mở Camera trên iPhone/iPad (hoặc Safari) để quét mã QR và bấm Install trực tiếp qua giao thức itms-services."
                 : "Mở Camera trên điện thoại Android để quét mã QR và tải file APK trực tiếp.";
 
-            document.getElementById('qrDirectLink').href = isIos ? app.installUrl : (app.fileUrl || app.webInstallUrl);
+            document.getElementById('qrDirectLink').href = safeUrl(isIos ? app.installUrl : (app.fileUrl || app.webInstallUrl));
             document.getElementById('qrModal').style.display = 'flex';
         }
 
@@ -1064,7 +1166,12 @@
 
         function escapeHtml(str) {
             if (!str) return '';
-            return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+            return String(str)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;");
         }
 
         // Close modal on click outside
